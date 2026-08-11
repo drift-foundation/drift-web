@@ -1,0 +1,23 @@
+module spike;
+
+import std.core as core;
+import std.console as console;
+
+pub struct Headers {
+	pub keys: Array<String>,
+	pub values: Array<String>,
+}
+
+pub error E2 {
+	status: Int,
+	headers: Headers,
+}
+
+pub fn main() nothrow -> Int {
+	var k: Array<String> = [];
+	var v: Array<String> = [];
+	val h = Headers(keys = move k, values = move v);
+	val e = E2(status = 503, headers = move h);
+	console.println("ok");
+	return 0;
+}

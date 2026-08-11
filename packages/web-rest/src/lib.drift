@@ -5,6 +5,7 @@ import std.json as json;
 import std.concurrent as conc;
 import web.jwt as jwt;
 import web.rest.errors as errors;
+import web.rest.headers as headers;
 import web.rest.events as events;
 import web.rest.response as response;
 import web.rest.context as context;
@@ -19,6 +20,7 @@ import web.rest.validation_collector as validation_collector;
 export {
 	// Types
 	RestError,
+	HeaderError,
 	Response,
 	Request,
 	Context,
@@ -41,6 +43,7 @@ export {
 	EVENT_NOT_FOUND,
 	EVENT_CONFLICT,
 	EVENT_INTERNAL,
+	EVENT_UNAVAILABLE,
 	TAG_INTERNAL_ERROR,
 	rest_error,
 	add_field,
@@ -48,6 +51,8 @@ export {
 	// Response
 	json_response,
 	with_response_header,
+	close_response_connection,
+	with_error_header,
 	error_envelope,
 	// JSON field extraction
 	require_json_string,
@@ -109,6 +114,7 @@ export {
 };
 
 pub type RestError = errors.RestError;
+pub type HeaderError = headers.HeaderError;
 pub type Response = response.Response;
 pub type Request = request.Request;
 pub type Context = context.Context;
@@ -134,6 +140,7 @@ pub const EVENT_FORBIDDEN: String = "forbidden";
 pub const EVENT_NOT_FOUND: String = "not-found";
 pub const EVENT_CONFLICT: String = "conflict";
 pub const EVENT_INTERNAL: String = "internal";
+pub const EVENT_UNAVAILABLE: String = "unavailable";
 pub const TAG_INTERNAL_ERROR: String = "internal-error";
 
 pub fn rest_error(status: Int, event: String, tag: String, message: String) nothrow -> RestError {
@@ -152,8 +159,22 @@ pub fn json_response(status: Int, body: String) nothrow -> Response {
 	return response.json_response(status, body);
 }
 
-pub fn with_response_header(resp: &mut Response, key: String, value: String) nothrow -> Void {
+pub fn with_response_header(resp: &mut Response, key: String, value: String) nothrow -> core.Result<Void, HeaderError> {
 	return response.with_response_header(resp, key, value);
+}
+
+// Ask the server to close the connection after this response. Setting a
+// `Connection` header is rejected; this is the supported path, and it drives
+// the emitted header and the socket lifetime from one decision.
+pub fn close_response_connection(resp: &mut Response) nothrow -> Void {
+	return response.close_response_connection(resp);
+}
+
+// Attach an application response header to an error. Same validation policy as
+// with_response_header; the header survives to the emitted error envelope on
+// both the returned and the thrown route.
+pub fn with_error_header(err: &mut RestError, key: String, value: String) nothrow -> core.Result<Void, HeaderError> {
+	return errors.with_error_header(err, key, value);
 }
 
 pub fn error_envelope(err: &RestError, event_id: &String) nothrow -> Response {

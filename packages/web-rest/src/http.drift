@@ -326,7 +326,9 @@ fn _reason_phrase(status: Int) nothrow -> String {
 	if status == 403 { return "Forbidden"; }
 	if status == 404 { return "Not Found"; }
 	if status == 409 { return "Conflict"; }
+	if status == 422 { return "Unprocessable Content"; }
 	if status == 500 { return "Internal Server Error"; }
+	if status == 503 { return "Service Unavailable"; }
 	return "Unknown";
 }
 
@@ -354,15 +356,19 @@ pub fn serialize_response_string(resp: &response.Response, conn_close: Bool) not
 		val ka = "keep-alive";
 		text.sb_append_string(&mut sb, ka);
 	}
-	// Custom response headers.
+	// Custom response headers. Read through the owning module's accessors:
+	// Response's arrays are private, so everything reaching here was already
+	// validated by web.rest.headers and cannot restate a server-owned field.
+	// The accessors return borrows, so this stays copy-free on the hot path.
 	var hi = 0;
-	while hi < resp.header_keys.len {
+	val hcount = response.response_header_count(resp);
+	while hi < hcount {
 		val crlf = "\r\n";
 		text.sb_append_string(&mut sb, crlf);
-		text.sb_append_string(&mut sb, resp.header_keys[hi]);
+		text.sb_append_string(&mut sb, response.response_header_key(resp, hi));
 		val sep = ": ";
 		text.sb_append_string(&mut sb, sep);
-		text.sb_append_string(&mut sb, resp.header_values[hi]);
+		text.sb_append_string(&mut sb, response.response_header_value(resp, hi));
 		hi = hi + 1;
 	}
 	val end = "\r\n\r\n";

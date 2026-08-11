@@ -1,0 +1,383 @@
+module web.rest.tests.unit.error_headers_test;
+
+import std.core as core;
+import std.io as io;
+import std.console as console;
+import std.format as fmt;
+import web.rest as rest;
+import web.rest.response as response;
+
+// Error-carried response headers.
+//
+// Behavior is driven through the public facade — the surface an application
+// sees. `web.rest.response` is imported for ONE reason: the read accessors that
+// let this test inspect what actually reached the `Response`. Asserting the
+// encoded `headers_json` round-trip alone would not prove any header was
+// emitted, and the accessors are deliberately not on the facade, so a
+// package-internal import is the only way to check it here.
+//
+// Two deliberately different rules meet here and the tests pin both:
+//
+//   `with_error_header` is PERMISSIVE about malformed prior state — it rebuilds
+//   from empty and appends — matching `add_field`, which already discards
+//   unparseable `fields_json`. It is ATOMIC about the new pair: an invalid one
+//   changes nothing at all.
+//
+//   `error_envelope` is STRICT — any invalid carried state yields the safe 500
+//   with zero application headers. Emitting is the last chance to be wrong on
+//   the wire, and there is nothing left to rebuild from.
+//
+// The wire-level assertions (exact 503/422 status lines, one Retry-After, no
+// framing duplication, thrown vs returned parity) need a real socket and live
+// in tests/e2e/rest_error_headers_test.drift.
+
+fn _str_with_byte(b: Byte) nothrow -> String {
+	var buf = io.buffer(3);
+	io.buffer_write(&mut buf, 0, cast<Byte>(97));
+	io.buffer_write(&mut buf, 1, b);
+	io.buffer_write(&mut buf, 2, cast<Byte>(98));
+	return core.string_from_utf8_bytes(io.buffer_ptr(&buf), 3);
+}
+
+fn _err(headers_json: String) nothrow -> rest.RestError {
+	return rest.RestError(status = 400, event = "request-invalid", tag = "x", message = "y", fields_json = "{}", headers_json = move headers_json);
+}
+
+fn _fail(label: &String, detail: &String) nothrow -> Int {
+	console.println("FAIL " + *label + ": " + *detail);
+	return 1;
+}
+
+// --- with_error_header: the happy path, order and duplicates ---
+
+fn scenario_append() nothrow -> Int {
+	var fails = 0;
+
+	var e = _err("[]");
+	match rest.with_error_header(e, "Retry-After", "30") {
+		core.Result::Err(_) => {
+			val l = "single append";
+			val d = "expected Ok";
+			fails = fails + _fail(l, d);
+		},
+		core.Result::Ok(_) => {
+			if e.headers_json != "[[\"Retry-After\",\"30\"]]" {
+				val l = "single append";
+				fails = fails + _fail(l, e.headers_json);
+			}
+		}
+	}
+
+	// Order and duplicates survive exactly — this is what Set-Cookie needs.
+	var e2 = _err("[]");
+	val _a = rest.with_error_header(e2, "Set-Cookie", "a=1");
+	val _b = rest.with_error_header(e2, "Set-Cookie", "b=2");
+	val _c = rest.with_error_header(e2, "Retry-After", "30");
+	val want = "[[\"Set-Cookie\",\"a=1\"],[\"Set-Cookie\",\"b=2\"],[\"Retry-After\",\"30\"]]";
+	if e2.headers_json != want {
+		val l = "order and duplicates";
+		fails = fails + _fail(l, e2.headers_json);
+	}
+
+	return fails;
+}
+
+// --- with_error_header: atomic rejection ---
+//
+// Every rejection must leave the prior bytes byte-for-byte unchanged. A caller
+// who fumbles one header must not lose the headers already set.
+
+fn _expect_rejected_unchanged(label: &String, key: String, value: String, want_tag: &String) nothrow -> Int {
+	val prior = "[[\"Set-Cookie\",\"keep=me\"]]";
+	var e = _err(prior);
+	match rest.with_error_header(e, move key, move value) {
+		core.Result::Ok(_) => {
+			val d = "expected rejection, got Ok";
+			return _fail(label, d);
+		},
+		core.Result::Err(err) => {
+			if err.tag != *want_tag {
+				val d = "tag " + err.tag + " != " + *want_tag;
+				return _fail(label, d);
+			}
+			if e.headers_json != prior {
+				val d = "prior state mutated to " + e.headers_json;
+				return _fail(label, d);
+			}
+			return 0;
+		}
+	}
+}
+
+fn scenario_atomic_rejection() nothrow -> Int {
+	var fails = 0;
+	val t_name = "invalid-header-name";
+	val t_value = "invalid-header-value";
+	val t_reserved = "server-owned-header";
+
+	val l1 = "empty name";
+	fails = fails + _expect_rejected_unchanged(l1, "", "v", t_name);
+	val l2 = "name with space";
+	fails = fails + _expect_rejected_unchanged(l2, "X Test", "v", t_name);
+	val l3 = "CRLF injection in value";
+	fails = fails + _expect_rejected_unchanged(l3, "X-Test", "a\r\nInjected: yes", t_value);
+	val l4 = "NUL in value";
+	fails = fails + _expect_rejected_unchanged(l4, "X-Test", _str_with_byte(cast<Byte>(0)), t_value);
+	val l5 = "reserved Connection";
+	fails = fails + _expect_rejected_unchanged(l5, "Connection", "close", t_reserved);
+	val l6 = "reserved lowercase content-length";
+	fails = fails + _expect_rejected_unchanged(l6, "content-length", "0", t_reserved);
+
+	// Retry-After must NOT be reserved — the 503 contract depends on it.
+	var e = _err("[]");
+	match rest.with_error_header(e, "Retry-After", "120") {
+		core.Result::Err(er) => {
+			val l = "Retry-After must be allowed";
+			fails = fails + _fail(l, er.tag);
+		},
+		core.Result::Ok(_) => {}
+	}
+
+	return fails;
+}
+
+// --- with_error_header: permissive rebuild over malformed prior state ---
+
+fn _expect_rebuild(label: &String, prior: String) nothrow -> Int {
+	var e = _err(move prior);
+	match rest.with_error_header(e, "Retry-After", "30") {
+		core.Result::Err(er) => {
+			val d = "expected Ok, rejected with " + er.tag;
+			return _fail(label, d);
+		},
+		core.Result::Ok(_) => {
+			// Rebuilt from empty: exactly the new pair, prior entries dropped.
+			if e.headers_json != "[[\"Retry-After\",\"30\"]]" {
+				return _fail(label, e.headers_json);
+			}
+			return 0;
+		}
+	}
+}
+
+fn scenario_rebuild() nothrow -> Int {
+	var fails = 0;
+
+	val l1 = "empty string";
+	fails = fails + _expect_rebuild(l1, "");
+	val l2 = "malformed json";
+	fails = fails + _expect_rebuild(l2, "[[\"A\",\"B\"]");
+	val l3 = "scalar";
+	fails = fails + _expect_rebuild(l3, "7");
+	val l4 = "object not array";
+	fails = fails + _expect_rebuild(l4, "{}");
+	val l5 = "ragged pair";
+	fails = fails + _expect_rebuild(l5, "[[\"A\"]]");
+	val l6 = "three-element pair";
+	fails = fails + _expect_rebuild(l6, "[[\"A\",\"B\",\"C\"]]");
+	val l7 = "non-string value";
+	fails = fails + _expect_rebuild(l7, "[[\"A\",7]]");
+	val l8 = "flat array";
+	fails = fails + _expect_rebuild(l8, "[\"A\",\"B\"]");
+
+	// The cases that matter most: STRUCTURALLY VALID JSON whose pair would not
+	// survive the header policy. A shape-only boundary would decode these,
+	// append the new pair, and faithfully re-encode the unsafe one.
+	//
+	// The control bytes MUST be written as JSON escapes. A raw CR or LF in the
+	// source literal is a raw control byte in the JSON *text*, which the parser
+	// rejects as unescaped-control before validate_header ever sees a decoded
+	// value — the case would then pass while proving nothing about the policy.
+	// These escapes parse cleanly and are rejected on their decoded content,
+	// which is the property under test.
+	val l9 = "structurally valid, invalid name";
+	fails = fails + _expect_rebuild(l9, "[[\"Bad Name\",\"v\"]]");
+	val l10 = "escaped CR in value";
+	fails = fails + _expect_rebuild(l10, "[[\"X-Test\",\"a\\rb\"]]");
+	val l11 = "escaped LF in value";
+	fails = fails + _expect_rebuild(l11, "[[\"X-Test\",\"a\\nb\"]]");
+	val l12 = "escaped CRLF injection in value";
+	fails = fails + _expect_rebuild(l12, "[[\"X-Test\",\"a\\r\\nInjected: yes\"]]");
+	val l13 = "escaped NUL in value";
+	fails = fails + _expect_rebuild(l13, "[[\"X-Test\",\"a\\u0000b\"]]");
+	val l14 = "structurally valid, reserved name";
+	fails = fails + _expect_rebuild(l14, "[[\"Content-Length\",\"999\"]]");
+
+	// POSITIVE CONTROL for the four escape cases above. An escaped but harmless
+	// character must decode AND be preserved. Without this, a broken escape path
+	// would make every case above "pass" by failing to parse — the exact trap
+	// the raw-control version fell into.
+	var e = _err("[[\"X-Test\",\"a\\u0041b\"]]");
+	match rest.with_error_header(e, "Retry-After", "30") {
+		core.Result::Err(er) => {
+			val l = "escape positive control";
+			fails = fails + _fail(l, "rejected with " + er.tag);
+		},
+		core.Result::Ok(_) => {
+			val want = "[[\"X-Test\",\"aAb\"],[\"Retry-After\",\"30\"]]";
+			if e.headers_json != want {
+				val l = "escape positive control: prior pair must survive";
+				fails = fails + _fail(l, e.headers_json);
+			}
+		}
+	}
+
+	return fails;
+}
+
+// --- error_envelope: strict ---
+
+fn _envelope_body(err: &rest.RestError) nothrow -> String {
+	val eid = "eid-1";
+	val resp = rest.error_envelope(err, eid);
+	return resp.body;
+}
+
+fn _envelope_status(err: &rest.RestError) nothrow -> Int {
+	val eid = "eid-1";
+	val resp = rest.error_envelope(err, eid);
+	return resp.status;
+}
+
+fn _expect_safe_500(label: &String, headers_json: String) nothrow -> Int {
+	val e = _err(move headers_json);
+	val eid = "eid-1";
+	val resp = rest.error_envelope(e, eid);
+
+	if resp.status != 500 {
+		val d = "status " + fmt.format_int(resp.status) + " != 500";
+		return _fail(label, d);
+	}
+	// The safe fallback in full: internal event/tag, empty fields, and the
+	// CURRENT event_id rather than a fresh one.
+	val want = "{\"event\":\"internal\",\"tag\":\"internal-error\",\"event_id\":\"eid-1\",\"fields\":{}}";
+	if resp.body != want {
+		val d = "body was " + resp.body;
+		return _fail(label, d);
+	}
+	// The other half of the contract, and the half a body assertion cannot see:
+	// ZERO application headers reach the response. Without this, a fallback that
+	// emitted the very headers it rejected would still pass.
+	val n = response.response_header_count(resp);
+	if n != 0 {
+		val d = "expected 0 application headers, saw " + fmt.format_int(n);
+		return _fail(label, d);
+	}
+	return 0;
+}
+
+fn scenario_envelope_strict() nothrow -> Int {
+	var fails = 0;
+
+	val l1 = "empty string";
+	fails = fails + _expect_safe_500(l1, "");
+	val l2 = "malformed json";
+	fails = fails + _expect_safe_500(l2, "[[\"A\",\"B\"]");
+	val l3 = "scalar";
+	fails = fails + _expect_safe_500(l3, "7");
+	val l4 = "object not array";
+	fails = fails + _expect_safe_500(l4, "{}");
+	val l5 = "ragged pair";
+	fails = fails + _expect_safe_500(l5, "[[\"A\"]]");
+	val l6 = "structurally valid, invalid name";
+	fails = fails + _expect_safe_500(l6, "[[\"Bad Name\",\"v\"]]");
+	// JSON-escaped controls, for the same reason as the rebuild cases above:
+	// raw bytes would be rejected by the parser and never reach the policy.
+	val l7 = "escaped CR in value";
+	fails = fails + _expect_safe_500(l7, "[[\"X-Test\",\"a\\rb\"]]");
+	val l8 = "escaped LF in value";
+	fails = fails + _expect_safe_500(l8, "[[\"X-Test\",\"a\\nb\"]]");
+	val l9 = "escaped NUL in value";
+	fails = fails + _expect_safe_500(l9, "[[\"X-Test\",\"a\\u0000b\"]]");
+	val l10 = "structurally valid, reserved name";
+	fails = fails + _expect_safe_500(l10, "[[\"Content-Length\",\"999\"]]");
+
+	return fails;
+}
+
+// --- error_envelope: headerless parity, and valid headers applied ---
+
+fn scenario_envelope_ok() nothrow -> Int {
+	var fails = 0;
+
+	// Byte parity for the headerless case: the envelope an existing consumer
+	// already receives must not move.
+	val e = _err("[]");
+	val want = "{\"event\":\"request-invalid\",\"tag\":\"x\",\"event_id\":\"eid-1\",\"fields\":{}}";
+	val body = _envelope_body(e);
+	if body != want {
+		val l = "headerless envelope byte parity";
+		fails = fails + _fail(l, body);
+	}
+	val status = _envelope_status(e);
+	if status != 400 {
+		val l = "headerless envelope status";
+		fails = fails + _fail(l, fmt.format_int(status));
+	}
+
+	// Headerless must also mean zero headers on the response, not merely an
+	// unchanged body.
+	val eid = "eid-1";
+	val resp0 = rest.error_envelope(e, eid);
+	val n0 = response.response_header_count(resp0);
+	if n0 != 0 {
+		val l = "headerless envelope must emit no headers";
+		fails = fails + _fail(l, fmt.format_int(n0));
+	}
+
+	// A valid carried list must reach the response unchanged in order, and the
+	// body must be identical to the headerless one — headers do not touch it.
+	var e2 = _err("[]");
+	val _a = rest.with_error_header(e2, "Set-Cookie", "a=1");
+	val _b = rest.with_error_header(e2, "Set-Cookie", "b=2");
+	val _c = rest.with_error_header(e2, "Retry-After", "30");
+	val resp2 = rest.error_envelope(e2, eid);
+	if resp2.body != want {
+		val l = "headers must not alter the envelope body";
+		fails = fails + _fail(l, resp2.body);
+	}
+	if resp2.status != 400 {
+		val l = "carried-header envelope status";
+		fails = fails + _fail(l, fmt.format_int(resp2.status));
+	}
+
+	// The emitted header state itself: exact count, names, values and ORDER,
+	// including the duplicate Set-Cookie. The encoding round-trip is not proof
+	// that anything reached the Response.
+	val n2 = response.response_header_count(resp2);
+	if n2 != 3 {
+		val l = "expected 3 emitted headers";
+		fails = fails + _fail(l, fmt.format_int(n2));
+	} else {
+		if *response.response_header_key(resp2, 0) != "Set-Cookie" or *response.response_header_value(resp2, 0) != "a=1" {
+			val l = "emitted header 0";
+			fails = fails + _fail(l, *response.response_header_key(resp2, 0) + ": " + *response.response_header_value(resp2, 0));
+		}
+		if *response.response_header_key(resp2, 1) != "Set-Cookie" or *response.response_header_value(resp2, 1) != "b=2" {
+			val l = "emitted header 1 (duplicate must survive)";
+			fails = fails + _fail(l, *response.response_header_key(resp2, 1) + ": " + *response.response_header_value(resp2, 1));
+		}
+		if *response.response_header_key(resp2, 2) != "Retry-After" or *response.response_header_value(resp2, 2) != "30" {
+			val l = "emitted header 2";
+			fails = fails + _fail(l, *response.response_header_key(resp2, 2) + ": " + *response.response_header_value(resp2, 2));
+		}
+	}
+
+	return fails;
+}
+
+pub fn main() nothrow -> Int {
+	var fails = 0;
+	fails = fails + scenario_append();
+	fails = fails + scenario_atomic_rejection();
+	fails = fails + scenario_rebuild();
+	fails = fails + scenario_envelope_strict();
+	fails = fails + scenario_envelope_ok();
+
+	if fails != 0 {
+		console.println("error headers unit: " + fmt.format_int(fails) + " failure(s)");
+		return 1;
+	}
+	console.println("error headers unit: all scenarios passed");
+	return 0;
+}

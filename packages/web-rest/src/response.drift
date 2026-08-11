@@ -4,29 +4,79 @@ import std.core as core;
 import std.json as json;
 import std.text as text;
 import web.rest.errors as errors;
+import web.rest.headers as headers;
 
 export {
 	Response,
 	json_response,
+	with_response_header,
+	close_response_connection,
+	response_header_count,
+	response_header_key,
+	response_header_value,
+	response_wants_close,
 	error_envelope
 };
 
+// `status` and `body` stay public; the header arrays and the close flag do
+// NOT. Field visibility is what closes the bypass: with private arrays a
+// foreign module can neither construct a Response nor mutate its headers
+// (E-PRIVATE-FIELD), so the serializer only ever receives header state this
+// module produced through the validating mutator. Read access for
+// web.rest.http is by borrowed accessor, which costs no copy.
 pub struct Response {
 	pub status: Int,
 	pub body: String,
-	pub header_keys: Array<String>,
-	pub header_values: Array<String>
+	header_keys: Array<String>,
+	header_values: Array<String>,
+	close_connection: Bool
 }
 
 pub fn json_response(status: Int, body: String) nothrow -> Response {
 	var hk: Array<String> = [];
 	var hv: Array<String> = [];
-	return Response(status = status, body = body, header_keys = move hk, header_values = move hv);
+	return Response(status = status, body = body, header_keys = move hk, header_values = move hv, close_connection = false);
 }
 
-pub fn with_response_header(resp: &mut Response, key: String, value: String) nothrow -> Void {
+// Application-controlled response headers. Validated through the one shared
+// policy in web.rest.headers; a rejection is OBSERVABLE and nothing is
+// appended. Duplicates and insertion order are preserved exactly, which is
+// what repeated Set-Cookie needs.
+pub fn with_response_header(resp: &mut Response, key: String, value: String) nothrow -> core.Result<Void, headers.HeaderError> {
+	match headers.validate_header(key, value) {
+		core.Result::Err(e) => { return core.Result::Err(move e); },
+		core.Result::Ok(_) => {}
+	}
 	resp.header_keys.push(key);
 	resp.header_values.push(value);
+	return core.Result::Ok(core.void_value());
+}
+
+// The supported way for an application to ask for connection close. It sets
+// owned state that the server folds into ONE close decision driving both the
+// emitted Connection header and the socket's lifetime; writing a Connection
+// header is rejected instead.
+pub fn close_response_connection(resp: &mut Response) nothrow -> Void {
+	resp.close_connection = true;
+}
+
+// Read-only accessors for web.rest.http. Deliberately not re-exported by the
+// facade: applications have no reason to walk response header state, and
+// exporting them would reopen a read path this encapsulation just closed.
+pub fn response_header_count(resp: &Response) nothrow -> Int {
+	return resp.header_keys.len;
+}
+
+pub fn response_header_key(resp: &Response, i: Int) nothrow -> &String {
+	return &resp.header_keys[i];
+}
+
+pub fn response_header_value(resp: &Response, i: Int) nothrow -> &String {
+	return &resp.header_values[i];
+}
+
+pub fn response_wants_close(resp: &Response) nothrow -> Bool {
+	return resp.close_connection;
 }
 
 // Defensive accessor: RestError is a `pub error`, so callers can construct
@@ -47,7 +97,45 @@ fn _safe_fields_json(fields_json: &String) nothrow -> String {
 	}
 }
 
+// The safe fallback when carried header state cannot be trusted, specified
+// here so it cannot drift: status 500, event `internal`, tag `internal-error`,
+// empty `fields`, the CURRENT event_id, and ZERO application headers.
+//
+// Built DIRECTLY rather than by recursing through error_envelope with a fresh
+// RestError — that path would be re-entrant, and the fresh error could itself
+// carry malformed headers_json. The event_id is reused rather than regenerated
+// so an operator correlating a client report still lands on the same event.
+fn _safe_500(event_id: &String) nothrow -> Response {
+	val event_enc = core.diagnostic_json_string(errors.EVENT_INTERNAL);
+	val tag_enc = core.diagnostic_json_string(errors.TAG_INTERNAL_ERROR);
+	val eid_enc = core.diagnostic_json_string(event_id);
+	var sb = text.string_builder(256);
+	val p1 = "{\"event\":";
+	text.sb_append_string(&mut sb, p1);
+	text.sb_append_string(&mut sb, event_enc);
+	val p2 = ",\"tag\":";
+	text.sb_append_string(&mut sb, p2);
+	text.sb_append_string(&mut sb, tag_enc);
+	val p3 = ",\"event_id\":";
+	text.sb_append_string(&mut sb, p3);
+	text.sb_append_string(&mut sb, eid_enc);
+	val p4 = ",\"fields\":{}}";
+	text.sb_append_string(&mut sb, p4);
+	val body = text.sb_build(&mut sb);
+	var hk: Array<String> = [];
+	var hv: Array<String> = [];
+	return Response(status = 500, body = body, header_keys = move hk, header_values = move hv, close_connection = false);
+}
+
 pub fn error_envelope(err: &errors.RestError, event_id: &String) nothrow -> Response {
+	// STRICT side of the boundary. Any structurally or semantically invalid
+	// carried header state yields the safe 500 with zero application headers.
+	// No partial application: all validated pairs, or none. `with_error_header`
+	// is permissive about prior state because it can rebuild; this cannot,
+	// because emitting is the last chance to be wrong on the wire.
+	val decoded = headers.decode_header_pairs(err.headers_json);
+	if !decoded.ok { return _safe_500(event_id); }
+
 	val event_enc = core.diagnostic_json_string(err.event);
 	val tag_enc = core.diagnostic_json_string(err.tag);
 	val eid_enc = core.diagnostic_json_string(event_id);
@@ -70,5 +158,16 @@ pub fn error_envelope(err: &errors.RestError, event_id: &String) nothrow -> Resp
 	val body = text.sb_build(&mut sb);
 	var hk: Array<String> = [];
 	var hv: Array<String> = [];
-	return Response(status = err.status, body = body, header_keys = move hk, header_values = move hv);
+	var resp = Response(status = err.status, body = body, header_keys = move hk, header_values = move hv, close_connection = false);
+	// Copied in directly: every pair already passed the same validate_header
+	// policy inside decode_header_pairs, so re-running the mutator would only
+	// re-validate what the boundary just proved.
+	var i = 0;
+	val n = headers.header_pair_count(decoded.pairs);
+	while i < n {
+		resp.header_keys.push(*headers.header_pair_name(decoded.pairs, i));
+		resp.header_values.push(*headers.header_pair_value(decoded.pairs, i));
+		i = i + 1;
+	}
+	return move resp;
 }

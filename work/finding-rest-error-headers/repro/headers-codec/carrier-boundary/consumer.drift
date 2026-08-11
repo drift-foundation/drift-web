@@ -1,0 +1,28 @@
+module spike.consumer;
+
+import std.console as console;
+import std.format as fmt;
+import spike.headers as h;
+
+pub fn main() nothrow -> Int {
+	val text = "[[\"Set-Cookie\",\"a=1\"],[\"Set-Cookie\",\"b=2\"],[\"Retry-After\",\"30\"]]";
+	val d = h.decode_header_pairs(text);
+	if !d.ok { console.println("FAIL: decode"); return 1; }
+
+	val n = h.header_pair_count(d.pairs);
+	if n != 3 { console.println("FAIL: count " + fmt.format_int(n)); return 2; }
+
+	var i = 0;
+	while i < n {
+		val k = h.header_pair_name(d.pairs, i);
+		val v = h.header_pair_value(d.pairs, i);
+		console.println("  " + *k + ": " + *v);
+		i = i + 1;
+	}
+
+	var fresh = h.new_header_pairs();
+	h.push_header_pair(fresh, "Retry-After", "30");
+	console.println("rebuilt: " + h.encode_header_pairs(fresh));
+	console.println("consumer can branch, count, walk, rebuild, encode");
+	return 0;
+}

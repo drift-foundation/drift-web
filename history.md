@@ -1,5 +1,39 @@
 # History
 
+## 2026-08-11
+
+- Shipped `web-rest@0.7.0` — validated response headers, server-owned connection close, and error-carried headers. Breaking release; see the break notes at the end of this entry.
+- Root-caused and fixed a response-framing defect (`CORE_BUG`): an application calling `with_response_header(resp, "Connection", "close")` produced **two contradicting `Connection` fields** on the wire, and the server kept serving the socket it had just advertised closing, because the close decision was derived from the request alone.
+  - New `packages/web-rest/src/headers.drift` holds one validation policy for every application-supplied header: RFC 9110 tchar names; values rejecting NUL/CR/LF/other C0/DEL while allowing SP, HTAB and UTF-8 above ASCII; nine case-insensitive server-owned/hop-by-hop reserved names. Precedence is first-match (invalid name → invalid value → reserved name), and the rejected value is never copied into the error.
+  - `Response.header_keys`, `header_values` and the new `close_connection` are **module-private**. Encapsulation, not discipline, is what closes the bypass: a foreign module can neither construct a `Response` nor mutate its headers (`E-PRIVATE-FIELD`), so the serializer only ever receives validated state. `web.rest.http` reads through borrowed accessors, so the hot path stays copy-free.
+  - `with_response_header` returns `core.Result<Void, HeaderError>`; rejection is observable and nothing is appended.
+  - New `close_response_connection(resp)` is the supported way to close. `_dispatch_to_bytes` folds it with the request's own framing into ONE decision carried by a new `DispatchOut` struct alongside the serialized bytes, so the emitted `Connection` header and the socket's lifetime cannot disagree.
+  - `packages/web-client/tests/e2e/pool_framing_test.drift` moved onto the owned API; it had been passing on client leniency while the wire was malformed.
+- Added error-carried response headers, so a `503` can deliver the `Retry-After` a client needs to honor a backoff:
+  - `RestError` gains a required `headers_json: String` — the ordered `[[name, value], …]` encoding produced by `headers.drift`, `"[]"` when empty. It is a String because a `pub error` field must be a projectable scalar (`Array`, `Optional` and wrapper structs are rejected with `E_PUB_ERROR_FIELD_NOT_PROJECTABLE`) and takes no default, so every construction site supplies it explicitly.
+  - `with_error_header` shares the one validation policy. It is **atomic** on failure — an invalid or reserved new pair leaves the prior encoding byte-for-byte unchanged — and **permissive** about malformed prior state, rebuilding from empty exactly as `add_field` already discards unparseable `fields_json`.
+  - The decode boundary validates **semantics, not just JSON shape**. `RestError` is publicly constructible, so well-formed JSON can carry a pair with a reserved name or a CR/LF value; a shape-only check would let that be re-encoded faithfully and reintroduce response splitting through the error path.
+  - `error_envelope` is strict: any structurally or semantically invalid carried state yields a safe `500` with the current `event_id` and zero application headers, built directly rather than by recursing through `error_envelope`.
+  - Headers survive on **both** error routes — the returned `Result::Err(RestError)` and the thrown `RestError` crossing `_dispatch_throws`. Typed events (`RestBadRequest` etc.) convert headerless.
+  - Added `EVENT_UNAVAILABLE = "unavailable"`, and `_reason_phrase` now spells `422 Unprocessable Content` and `503 Service Unavailable`. DriftQuery was already shipping `HTTP/1.1 422 Unknown` on a live wire; that is fixed rather than migrated onto the new envelope unchanged.
+- Tests (new web-rest unit/e2e files run plain + ASAN + memcheck; the consumer fixture runs plain + memcheck, which is what the consumer lane provides):
+  - `packages/web-rest/tests/unit/header_validation_test.drift` — the Result/HeaderError contract, pinning literal tag values rather than comparing a constant against itself
+  - `packages/web-rest/tests/unit/error_headers_test.drift` — atomic rejection, permissive rebuild, strict envelope, and the exact safe-500 bytes
+  - `packages/web-rest/tests/e2e/response_header_framing_test.drift` — exactly one truthful `Connection`, rejected framing fields, headerless byte parity, ordered duplicate `Set-Cookie`, and a bodyless 204
+  - `packages/web-rest/tests/e2e/server_owned_close_test.drift` — advertised close is honored, with a keep-alive control
+  - `packages/web-rest/tests/e2e/rest_error_headers_test.drift` — live 503 + `Retry-After`, returned/thrown header-block parity, the 422 phrase, headerless typed events
+  - `tests/consumer/rest_error_headers_test.drift` — facade-only reachability, including `HeaderError` matchable by a consumer
+- **Correction to the rule recorded on 2026-07-26** (`web-client must bump whenever web-jwt/web-rest sources change`). That rule is wrong and is superseded here; the 2026-07-26 entry stands as historical record rather than being rewritten.
+  - `tools/run-consumer-tests.sh` builds consumer fixtures with `drift deploy` from the manifest and states outright that these tests do not compile package source into the test binary. The `--src-root` co-sourcing in `tools/emit_test_plan.py` belongs to the `test` gate's web-client test binaries, not to the published artifact.
+  - `compute_artifact_source_content_id` hashes the manifest artifact's identity, version, declared `module_paths`, `package_deps`, native deps and assets. `drift/manifest.json` declares web-client with its own modules and a net-tls dependency — no web-rest path, no web-rest dep. So a web-rest-only source change does not alter web-client's source content id.
+  - The `ea3aa80` episode that seemed to prove the rule is explained by the *version* changing, which is itself an SCI input. It proves a bump happened, not that one was required. web-client is accordingly **not** bumped by this release.
+- 0.7.0 break notes:
+  - `RestError` gains a required `headers_json` field — direct constructors break and must pass `"[]"`.
+  - `with_response_header` returns `core.Result<Void, HeaderError>` instead of `Void`.
+  - `Response` header arrays are private; direct construction and direct header mutation from outside `web.rest.response` no longer compile.
+  - Reserved header names are now rejected observably instead of being appended.
+  - `Content-Type` is reserved, which makes an existing latent limitation explicit rather than adding one.
+
 ## 2026-02-26
 
 - Initialized project history tracking.

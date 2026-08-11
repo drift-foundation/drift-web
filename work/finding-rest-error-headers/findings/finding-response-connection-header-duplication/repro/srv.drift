@@ -1,0 +1,37 @@
+module connspike;
+
+import std.core as core;
+import std.concurrent as conc;
+import std.console as console;
+import std.format as fmt;
+import web.rest as rest;
+
+fn close_handler(req: &rest.Request, ctx: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var resp = rest.json_response(200, "{\"closed\":true}");
+	rest.with_response_header(resp, "Connection", "close");
+	return core.Result::Ok(move resp);
+}
+
+pub fn main() nothrow -> Int {
+	var b = rest.new_app_builder();
+	rest.bind(b, "127.0.0.1", 0);
+	match rest.build_app(move b) {
+		core.Result::Err(_) => { return 1; },
+		core.Result::Ok(a) => {
+			var app = move a;
+			match rest.add_route(app, "GET", "/close", core.callback2(close_handler)) {
+				core.Result::Err(_) => { return 2; }, core.Result::Ok(_) => {} }
+			match rest.start(move app, conc.Duration(millis = 5000)) {
+				core.Result::Err(_) => { return 3; },
+				core.Result::Ok(rs) => {
+					var running = move rs;
+					console.println("PORT " + fmt.format_int(rest.server_port(running)));
+					conc.sleep(conc.Duration(millis = 8000));
+					match rest.shutdown(running) {
+						core.Result::Err(_) => { return 5; }, core.Result::Ok(_) => { return 0; } }
+				}
+			}
+		}
+	}
+	return 0;
+}

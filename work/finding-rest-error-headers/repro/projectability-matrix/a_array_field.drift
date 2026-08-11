@@ -1,0 +1,22 @@
+module spike;
+
+import std.core as core;
+import std.console as console;
+
+pub error E1 {
+	status: Int,
+	keys: Array<String>,
+}
+
+pub fn main() nothrow -> Int {
+	var ks: Array<String> = [];
+	ks.push("Retry-After");
+	val e = E1(status = 503, keys = move ks);
+	console.println(fmt_len(e));
+	return 0;
+}
+
+fn fmt_len(e: &E1) nothrow -> String {
+	if e.keys.len > 0 { return e.keys[0]; }
+	return "none";
+}

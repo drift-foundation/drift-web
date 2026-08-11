@@ -1,0 +1,15 @@
+module spike;
+
+import std.core as core;
+import std.console as console;
+
+pub error E6 {
+	status: Int,
+	headers_json: String = "",
+}
+
+pub fn main() nothrow -> Int {
+	val e = E6(status = 503);
+	console.println("default ok");
+	return 0;
+}

@@ -1,0 +1,11 @@
+module spike.consumer;
+
+import std.console as console;
+import spike.headers as h;
+
+pub fn main() nothrow -> Int {
+	var p = h.new_header_pairs();
+	p.keys.push("A");
+	console.println("mutated private array from a foreign module");
+	return 0;
+}

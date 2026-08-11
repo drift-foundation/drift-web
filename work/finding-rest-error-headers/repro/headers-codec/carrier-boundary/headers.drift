@@ -1,0 +1,104 @@
+module spike.headers;
+
+import std.core as core;
+import std.json as json;
+
+export {
+	HeaderPairs, DecodedHeaders,
+	new_header_pairs, push_header_pair,
+	header_pair_count, header_pair_name, header_pair_value,
+	encode_header_pairs, decode_header_pairs
+};
+
+// Arrays are PRIVATE: foreign modules cannot construct or mutate them, so a
+// length mismatch cannot be introduced from outside this module.
+pub struct HeaderPairs {
+	keys: Array<String>,
+	values: Array<String>,
+}
+
+// `ok` and `pairs` are PUBLIC so both consumers can branch and read.
+pub struct DecodedHeaders {
+	pub ok: Bool,
+	pub pairs: HeaderPairs,
+}
+
+pub fn new_header_pairs() nothrow -> HeaderPairs {
+	var k: Array<String> = [];
+	var v: Array<String> = [];
+	return HeaderPairs(keys = move k, values = move v);
+}
+
+// The ONLY way to add: one name and one value together.
+pub fn push_header_pair(p: &mut HeaderPairs, name: String, value: String) nothrow -> Void {
+	p.keys.push(move name);
+	p.values.push(move value);
+	return core.void_value();
+}
+
+pub fn header_pair_count(p: &HeaderPairs) nothrow -> Int {
+	return p.keys.len;
+}
+
+pub fn header_pair_name(p: &HeaderPairs, i: Int) nothrow -> &String {
+	return &p.keys[i];
+}
+
+pub fn header_pair_value(p: &HeaderPairs, i: Int) nothrow -> &String {
+	return &p.values[i];
+}
+
+pub fn encode_header_pairs(p: &HeaderPairs) nothrow -> String {
+	var arr = json.new_array();
+	var i = 0;
+	while i < p.keys.len {
+		var pair = json.new_array();
+		pair.push(json.JsonNode::String(p.keys[i]));
+		pair.push(json.JsonNode::String(p.values[i]));
+		arr.push(pair.to_node());
+		i = i + 1;
+	}
+	return json.encode_compact(arr.to_node());
+}
+
+pub fn decode_header_pairs(text: &String) nothrow -> DecodedHeaders {
+	var acc = new_header_pairs();
+	match json.parse(text) {
+		core.Result::Err(_) => { return DecodedHeaders(ok = false, pairs = move acc); },
+		core.Result::Ok(node) => {
+			match node.into_array() {
+				Optional::None() => { return DecodedHeaders(ok = false, pairs = move acc); },
+				Optional::Some(a) => {
+					var arr = move a;
+					var i = 0;
+					while i < arr.len() {
+						match arr.get(i) {
+							Optional::None() => { return DecodedHeaders(ok = false, pairs = move acc); },
+							Optional::Some(entry) => {
+								match entry.as_array() {
+									Optional::None() => { return DecodedHeaders(ok = false, pairs = move acc); },
+									Optional::Some(pair) => {
+										if pair.len != 2 { return DecodedHeaders(ok = false, pairs = move acc); }
+										match pair[0].as_string() {
+											Optional::None() => { return DecodedHeaders(ok = false, pairs = move acc); },
+											Optional::Some(k) => {
+												match pair[1].as_string() {
+													Optional::None() => { return DecodedHeaders(ok = false, pairs = move acc); },
+													Optional::Some(v) => {
+														push_header_pair(acc, move k, move v);
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+						i = i + 1;
+					}
+				}
+			}
+		}
+	}
+	return DecodedHeaders(ok = true, pairs = move acc);
+}

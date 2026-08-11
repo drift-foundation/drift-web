@@ -1,0 +1,146 @@
+module spike;
+
+import std.core as core;
+import std.json as json;
+import std.console as console;
+import std.format as fmt;
+
+// ONE carrier for both directions. Two independent arrays would let a caller
+// pass mismatched lengths; with a single owner every push adds exactly one
+// name and one value, so mismatch is unrepresentable rather than validated.
+struct HeaderPairs {
+	keys: Array<String>,
+	values: Array<String>,
+}
+
+fn new_pairs() nothrow -> HeaderPairs {
+	var k: Array<String> = [];
+	var v: Array<String> = [];
+	return HeaderPairs(keys = move k, values = move v);
+}
+
+fn push_pair(p: &mut HeaderPairs, name: String, value: String) nothrow -> Void {
+	p.keys.push(move name);
+	p.values.push(move value);
+	return core.void_value();
+}
+
+fn pair_count(p: &HeaderPairs) nothrow -> Int {
+	return p.keys.len;
+}
+
+// Encode: ordered array of two-element [name, value] arrays.
+fn encode(p: &HeaderPairs) nothrow -> String {
+	var arr = json.new_array();
+	var i = 0;
+	while i < p.keys.len {
+		var pair = json.new_array();
+		pair.push(json.JsonNode::String(p.keys[i]));
+		pair.push(json.JsonNode::String(p.values[i]));
+		arr.push(pair.to_node());
+		i = i + 1;
+	}
+	return json.encode_compact(arr.to_node());
+}
+
+struct Decoded {
+	ok: Bool,
+	pairs: HeaderPairs,
+}
+
+// Strict decode: whole-list validation, all-or-nothing.
+fn decode(text: &String) nothrow -> Decoded {
+	var acc = new_pairs();
+	match json.parse(text) {
+		core.Result::Err(_) => { return Decoded(ok = false, pairs = move acc); },
+		core.Result::Ok(node) => {
+			match node.into_array() {
+				Optional::None() => { return Decoded(ok = false, pairs = move acc); },
+				Optional::Some(a) => {
+					var arr = move a;
+					var i = 0;
+					while i < arr.len() {
+						match arr.get(i) {
+							Optional::None() => { return Decoded(ok = false, pairs = move acc); },
+							Optional::Some(entry) => {
+								match entry.as_array() {
+									Optional::None() => { return Decoded(ok = false, pairs = move acc); },
+									Optional::Some(pair) => {
+										if pair.len != 2 { return Decoded(ok = false, pairs = move acc); }
+										match pair[0].as_string() {
+											Optional::None() => { return Decoded(ok = false, pairs = move acc); },
+											Optional::Some(k) => {
+												match pair[1].as_string() {
+													Optional::None() => { return Decoded(ok = false, pairs = move acc); },
+													Optional::Some(v) => { push_pair(acc, move k, move v); }
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+						i = i + 1;
+					}
+				}
+			}
+		}
+	}
+	return Decoded(ok = true, pairs = move acc);
+}
+
+fn check(label: &String, text: &String, want_ok: Bool, want_n: Int) nothrow -> Int {
+	val d = decode(text);
+	if d.ok != want_ok { console.println("FAIL " + *label + ": ok mismatch"); return 1; }
+	if want_ok {
+		if pair_count(d.pairs) != want_n { console.println("FAIL " + *label + ": count " + fmt.format_int(pair_count(d.pairs))); return 1; }
+	}
+	console.println("ok " + *label);
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	var fails = 0;
+
+	var ps = new_pairs();
+	val empty_enc = encode(ps);
+	if empty_enc != "[]" { console.println("FAIL empty encode: " + empty_enc); fails = fails + 1; }
+	else { console.println("ok empty encode = []"); }
+
+	push_pair(ps, "Set-Cookie", "a=1");
+	push_pair(ps, "Set-Cookie", "b=2");
+	push_pair(ps, "Retry-After", "30");
+	val enc = encode(ps);
+	console.println("encoded: " + enc);
+
+	val round = decode(enc);
+	if !round.ok { console.println("FAIL roundtrip ok"); fails = fails + 1; }
+	else if pair_count(round.pairs) != 3 { console.println("FAIL roundtrip count"); fails = fails + 1; }
+	else if round.pairs.keys[0] != "Set-Cookie" or round.pairs.values[0] != "a=1" { console.println("FAIL order 0"); fails = fails + 1; }
+	else if round.pairs.keys[1] != "Set-Cookie" or round.pairs.values[1] != "b=2" { console.println("FAIL duplicate preserved"); fails = fails + 1; }
+	else if round.pairs.keys[2] != "Retry-After" { console.println("FAIL order 2"); fails = fails + 1; }
+	else { console.println("ok roundtrip preserves order and duplicates"); }
+
+	val s_empty = "[]";
+	fails = fails + check("empty list", s_empty, true, 0);
+	val s_blank = "";
+	fails = fails + check("blank string", s_blank, false, 0);
+	val s_obj = "{}";
+	fails = fails + check("object not array", s_obj, false, 0);
+	val s_scalar = "7";
+	fails = fails + check("scalar", s_scalar, false, 0);
+	val s_ragged = "[[\"A\"]]";
+	fails = fails + check("ragged pair", s_ragged, false, 0);
+	val s_three = "[[\"A\",\"B\",\"C\"]]";
+	fails = fails + check("three-element pair", s_three, false, 0);
+	val s_nonstr = "[[\"A\",7]]";
+	fails = fails + check("non-string value", s_nonstr, false, 0);
+	val s_flat = "[\"A\",\"B\"]";
+	fails = fails + check("flat array", s_flat, false, 0);
+	val s_bad = "[[\"A\",\"B\"]";
+	fails = fails + check("truncated json", s_bad, false, 0);
+
+	if fails != 0 { console.println("FAILURES: " + fmt.format_int(fails)); return 1; }
+	console.println("codec spike: all cases passed");
+	return 0;
+}

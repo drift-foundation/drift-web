@@ -1,0 +1,232 @@
+module web.rest.tests.unit.header_validation_test;
+
+import std.core as core;
+import std.io as io;
+import std.console as console;
+import std.format as fmt;
+import web.rest as rest;
+
+// Observable behavior of the shared application-header policy, through the
+// public facade only — the same surface an application sees.
+//
+// Tag values are written as LITERALS here, not read from a constant. The
+// facade deliberately exports no tag constants — its pinned surface is
+// HeaderError plus the two mutators — and an application matching on these
+// writes the literal too. Comparing a constant against itself would pass even
+// if the value shipped to applications changed.
+//
+// The wire-level framing invariant, ordered duplicates and headerless byte
+// parity live in tests/e2e/response_header_framing_test.drift; this file owns
+// every Result/HeaderError assertion.
+
+// Drift string literals carry no hex/unicode escape, so control-byte values
+// are built from bytes. `a<byte>b` keeps the offending byte in the middle,
+// where a naive scanner that only checks the ends would miss it.
+fn _str_with_byte(b: Byte) nothrow -> String {
+	var buf = io.buffer(3);
+	io.buffer_write(&mut buf, 0, cast<Byte>(97));
+	io.buffer_write(&mut buf, 1, b);
+	io.buffer_write(&mut buf, 2, cast<Byte>(98));
+	return core.string_from_utf8_bytes(io.buffer_ptr(&buf), 3);
+}
+
+fn _expect_err(label: &String, key: String, value: String, want_tag: &String, want_name: &String) nothrow -> Int {
+	var resp = rest.json_response(200, "{}");
+	match rest.with_response_header(resp, move key, move value) {
+		core.Result::Ok(_) => {
+			console.println("FAIL " + *label + ": expected rejection, got Ok");
+			return 1;
+		},
+		core.Result::Err(e) => {
+			if e.tag != *want_tag {
+				console.println("FAIL " + *label + ": tag " + e.tag + " != " + *want_tag);
+				return 1;
+			}
+			if e.name != *want_name {
+				console.println("FAIL " + *label + ": name " + e.name + " != " + *want_name);
+				return 1;
+			}
+			return 0;
+		}
+	}
+}
+
+fn _expect_ok(label: &String, key: String, value: String) nothrow -> Int {
+	var resp = rest.json_response(200, "{}");
+	match rest.with_response_header(resp, move key, move value) {
+		core.Result::Err(e) => {
+			console.println("FAIL " + *label + ": expected Ok, rejected with " + e.tag);
+			return 1;
+		},
+		core.Result::Ok(_) => { return 0; }
+	}
+}
+
+// --- Invalid names ---
+
+fn scenario_invalid_names() nothrow -> Int {
+	var fails = 0;
+	val tag = "invalid-header-name";
+
+	val l1 = "empty name";
+	val n1 = "";
+	fails = fails + _expect_err(l1, "", "v", tag, n1);
+
+	val l2 = "name with space";
+	val n2 = "X Test";
+	fails = fails + _expect_err(l2, "X Test", "v", tag, n2);
+
+	val l3 = "name with colon";
+	val n3 = "X-Test:";
+	fails = fails + _expect_err(l3, "X-Test:", "v", tag, n3);
+
+	val l4 = "non-ascii name";
+	val n4 = "X-Tést";
+	fails = fails + _expect_err(l4, "X-Tést", "v", tag, n4);
+
+	// Precedence: no exact reserved name is malformed, so the case that proves
+	// grammar rejection runs BEFORE policy matching is a reserved-LOOKING name
+	// that is malformed. It must report invalid-header-name, not
+	// server-owned-header.
+	val l5 = "reserved-looking but malformed";
+	val n5 = "Connection:";
+	fails = fails + _expect_err(l5, "Connection:", "close", tag, n5);
+
+	return fails;
+}
+
+// --- Invalid values ---
+
+fn scenario_invalid_values() nothrow -> Int {
+	var fails = 0;
+	val tag = "invalid-header-value";
+	val name = "X-Test";
+
+	val l1 = "NUL in value";
+	fails = fails + _expect_err(l1, "X-Test", _str_with_byte(cast<Byte>(0)), tag, name);
+
+	val l2 = "CR in value";
+	fails = fails + _expect_err(l2, "X-Test", "a\rb", tag, name);
+
+	val l3 = "LF in value";
+	fails = fails + _expect_err(l3, "X-Test", "a\nb", tag, name);
+
+	val l4 = "CRLF injection attempt";
+	fails = fails + _expect_err(l4, "X-Test", "a\r\nInjected: yes", tag, name);
+
+	val l5 = "other C0 control";
+	fails = fails + _expect_err(l5, "X-Test", _str_with_byte(cast<Byte>(1)), tag, name);
+
+	val l6 = "DEL in value";
+	fails = fails + _expect_err(l6, "X-Test", _str_with_byte(cast<Byte>(127)), tag, name);
+
+	return fails;
+}
+
+// --- Reserved names, ASCII case-insensitive ---
+
+fn scenario_reserved_names() nothrow -> Int {
+	var fails = 0;
+	val tag = "server-owned-header";
+
+	val l1 = "Connection";
+	val n1 = "Connection";
+	fails = fails + _expect_err(l1, "Connection", "close", tag, n1);
+
+	val l2 = "lowercase connection";
+	val n2 = "connection";
+	fails = fails + _expect_err(l2, "connection", "close", tag, n2);
+
+	val l3 = "uppercase CONTENT-LENGTH";
+	val n3 = "CONTENT-LENGTH";
+	fails = fails + _expect_err(l3, "CONTENT-LENGTH", "0", tag, n3);
+
+	val l4 = "mixed-case CoNtEnT-TyPe";
+	val n4 = "CoNtEnT-TyPe";
+	fails = fails + _expect_err(l4, "CoNtEnT-TyPe", "text/plain", tag, n4);
+
+	val l5 = "Transfer-Encoding";
+	val n5 = "Transfer-Encoding";
+	fails = fails + _expect_err(l5, "Transfer-Encoding", "chunked", tag, n5);
+
+	val l6 = "lowercase te";
+	val n6 = "te";
+	fails = fails + _expect_err(l6, "te", "trailers", tag, n6);
+
+	val l7 = "Keep-Alive";
+	val n7 = "Keep-Alive";
+	fails = fails + _expect_err(l7, "Keep-Alive", "timeout=5", tag, n7);
+
+	val l8 = "Proxy-Connection";
+	val n8 = "Proxy-Connection";
+	fails = fails + _expect_err(l8, "Proxy-Connection", "close", tag, n8);
+
+	val l9 = "Trailer";
+	val n9 = "Trailer";
+	fails = fails + _expect_err(l9, "Trailer", "Expires", tag, n9);
+
+	val l10 = "Upgrade";
+	val n10 = "Upgrade";
+	fails = fails + _expect_err(l10, "Upgrade", "websocket", tag, n10);
+
+	return fails;
+}
+
+// --- Accepted values ---
+
+fn scenario_accepted() nothrow -> Int {
+	var fails = 0;
+
+	val l1 = "ordinary value";
+	fails = fails + _expect_ok(l1, "Retry-After", "30");
+
+	val l2 = "empty value";
+	fails = fails + _expect_ok(l2, "X-Test", "");
+
+	// SP is named separately from leading/trailing SP in the value matrix, and
+	// a value of exactly one space is the boundary: an implementation that
+	// trimmed before checking emptiness would treat this as empty, and one that
+	// rejected SP outright would reject it. Neither is what the policy says.
+	val l3 = "single SP is a legal value";
+	fails = fails + _expect_ok(l3, "X-Test", " ");
+
+	val l3b = "leading and trailing space preserved, not stripped";
+	fails = fails + _expect_ok(l3b, "X-Test", "  padded  ");
+
+	val l4 = "HTAB is legal";
+	fails = fails + _expect_ok(l4, "X-Test", "a\tb");
+
+	val l5 = "UTF-8 above ASCII passes through";
+	fails = fails + _expect_ok(l5, "X-Test", "héllo");
+
+	val l6 = "Set-Cookie is NOT reserved";
+	fails = fails + _expect_ok(l6, "Set-Cookie", "sid=abc; Path=/");
+
+	val l7 = "every tchar special is a legal name";
+	fails = fails + _expect_ok(l7, "!#$%&'*+-.^_`|~0Aa", "v");
+
+	return fails;
+}
+
+// NOTE ON SCOPE. Ordered duplicates, headerless byte parity and the
+// server-owned close all need the serialized wire to observe, and
+// serialize_response_string is deliberately NOT public API — exporting it to
+// let a unit test peek would widen the public surface this slice just
+// narrowed. Those three assertions therefore live in
+// tests/e2e/response_header_framing_test.drift, which reads real bytes off a
+// socket. This file owns the Result/HeaderError contract, which needs no wire.
+
+pub fn main() nothrow -> Int {
+	var fails = 0;
+	fails = fails + scenario_invalid_names();
+	fails = fails + scenario_invalid_values();
+	fails = fails + scenario_reserved_names();
+	fails = fails + scenario_accepted();
+
+	if fails != 0 {
+		console.println("header validation unit: " + fmt.format_int(fails) + " failure(s)");
+		return 1;
+	}
+	console.println("header validation unit: all scenarios passed");
+	return 0;
+}

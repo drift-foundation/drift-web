@@ -1,0 +1,17 @@
+module spike;
+
+import std.core as core;
+import std.console as console;
+
+pub error E4 {
+	status: Int,
+	msg: String,
+	flag: Bool,
+	opt: Optional<String>,
+}
+
+pub fn main() nothrow -> Int {
+	val e = E4(status = 503, msg = "x", flag = true, opt = Optional::None());
+	console.println("ok scalars+optional");
+	return 0;
+}

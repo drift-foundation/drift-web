@@ -1,0 +1,529 @@
+module web.rest.tests.e2e.response_header_framing_test;
+
+import std.core as core;
+import std.io as io;
+import std.net as net;
+import std.concurrent as conc;
+import std.console as console;
+import std.format as fmt;
+import web.rest as rest;
+
+// Response framing invariant: a response carries EXACTLY ONE `Connection`
+// header, and its value agrees with what the server actually does with the
+// socket.
+//
+// The server owns `Connection` — it emits `keep-alive` or `close` from the
+// request's own framing, and drives the socket's lifetime from the same
+// decision. An application that sets a `Connection` response header must not
+// be able to add a second, contradicting field, and must not be able to make
+// the advertised framing disagree with the real one.
+//
+// Phrased as one invariant rather than "must say close" on purpose: once
+// application `Connection` is rejected, nothing is advertised on this path at
+// all, so a value assertion would be wrong. "One field, and it tells the
+// truth" is correct before and after.
+//
+// The handler below sets the header through today's mutator and discards the
+// return value, so this file stays valid if that mutator later returns a
+// Result.
+
+fn _close_header_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var resp = rest.json_response(200, "{\"closed\":true}");
+	rest.with_response_header(resp, "Connection", "close");
+	return core.Result::Ok(move resp);
+}
+
+fn _plain_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	return core.Result::Ok(rest.json_response(200, "{\"ok\":true}"));
+}
+
+// The other server-owned framing fields, by the same mechanism: the
+// serializer writes Content-Type and Content-Length itself, so an accepted
+// application copy would put a second, contradicting field on the wire. A
+// duplicate or conflicting Content-Length or Transfer-Encoding is the
+// request-smuggling / response-splitting class, not untidy output.
+// Ordered duplicates must survive exactly, and a rejected header must not
+// disturb the ones already accepted.
+fn _cookies_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var resp = rest.json_response(200, "{}");
+	rest.with_response_header(resp, "Set-Cookie", "a=1");
+	rest.with_response_header(resp, "Set-Cookie", "b=2");
+	rest.with_response_header(resp, "Retry-After", "30");
+	rest.with_response_header(resp, "Connection", "close");
+	return core.Result::Ok(move resp);
+}
+
+// A bodyless response is the sharpest case for this invariant. There is no
+// body to contradict a bogus Content-Length, so an application copy that got
+// through would look plausible on the wire; and it is where a reader that
+// stops at the header terminator and one that honors Content-Length agree by
+// accident, so asserting the exact bytes here is what makes the difference
+// observable.
+fn _empty_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var resp = rest.json_response(204, "");
+	rest.with_response_header(resp, "Connection", "close");
+	rest.with_response_header(resp, "Content-Length", "17");
+	rest.with_response_header(resp, "Transfer-Encoding", "chunked");
+	return core.Result::Ok(move resp);
+}
+
+fn _framing_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var resp = rest.json_response(200, "{\"framing\":true}");
+	rest.with_response_header(resp, "Content-Length", "999");
+	rest.with_response_header(resp, "Content-Type", "text/plain");
+	rest.with_response_header(resp, "Transfer-Encoding", "chunked");
+	return core.Result::Ok(move resp);
+}
+
+fn _to_bytes(s: &String) nothrow -> Array<Byte> {
+	var out: Array<Byte> = [];
+	var i = 0;
+	val n = s.byte_length();
+	while i < n {
+		out.push(core.string_byte_at(s, i));
+		i = i + 1;
+	}
+	return move out;
+}
+
+fn _bytes_to_string(raw: &Array<Byte>) nothrow -> String {
+	val n = raw.len;
+	if n == 0 { return ""; }
+	var b = io.buffer(n);
+	var i = 0;
+	while i < n {
+		io.buffer_write(&mut b, i, raw[i]);
+		i = i + 1;
+	}
+	return core.string_from_utf8_bytes(io.buffer_ptr(&b), n);
+}
+
+fn _substring(s: &String, start: Int, end: Int) nothrow -> String {
+	val n = end - start;
+	if n <= 0 { return ""; }
+	var b = io.buffer(n);
+	var i = 0;
+	while i < n {
+		io.buffer_write(&mut b, i, core.string_byte_at(s, start + i));
+		i = i + 1;
+	}
+	return core.string_from_utf8_bytes(io.buffer_ptr(&b), n);
+}
+
+fn _index_of(haystack: &String, needle: &String, from: Int) nothrow -> Int {
+	val h_len = haystack.byte_length();
+	val n_len = needle.byte_length();
+	if n_len == 0 { return -1; }
+	if n_len > h_len { return -1; }
+	var i = from;
+	val limit = h_len - n_len + 1;
+	while i < limit {
+		var matched = true;
+		var j = 0;
+		while j < n_len {
+			if core.string_byte_at(haystack, i + j) != core.string_byte_at(needle, j) {
+				matched = false;
+				j = n_len;
+			} else {
+				j = j + 1;
+			}
+		}
+		if matched { return i; }
+		i = i + 1;
+	}
+	return -1;
+}
+
+fn _contains(haystack: &String, needle: &String) nothrow -> Bool {
+	return _index_of(haystack, needle, 0) >= 0;
+}
+
+fn _count_occurrences(haystack: &String, needle: &String) nothrow -> Int {
+	var count = 0;
+	var pos = 0;
+	var searching = true;
+	while searching {
+		val hit = _index_of(haystack, needle, pos);
+		if hit < 0 {
+			searching = false;
+		} else {
+			count = count + 1;
+			pos = hit + needle.byte_length();
+		}
+	}
+	return count;
+}
+
+// Header block only: the body must never contribute to a header count.
+fn _header_block(resp: &String) nothrow -> String {
+	val sep = "\r\n\r\n";
+	val end = _index_of(resp, sep, 0);
+	if end < 0 { return _substring(resp, 0, resp.byte_length()); }
+	return _substring(resp, 0, end);
+}
+
+fn _write_request(stream: &mut net.TcpStream, raw: &String, timeout: conc.Duration) nothrow -> Bool {
+	val req_bytes = _to_bytes(raw);
+	var wbuf = io.buffer(req_bytes.len);
+	var i = 0;
+	while i < req_bytes.len {
+		io.buffer_write(&mut wbuf, i, req_bytes[i]);
+		i = i + 1;
+	}
+	match stream.write(wbuf, timeout) {
+		core.Result::Err(_) => { return false; },
+		core.Result::Ok(_) => { return true; }
+	}
+	return false;
+}
+
+// Declared body length, read out of a complete header block. -1 when absent,
+// which for this server means the response is malformed: every response it
+// serializes carries Content-Length, including a bodyless one (as 0).
+fn _content_length(headers: &String) nothrow -> Int {
+	val field = "\r\nContent-Length: ";
+	val at = _index_of(headers, field, 0);
+	if at < 0 { return -1; }
+	var i = at + field.byte_length();
+	val n = headers.byte_length();
+	var value = 0;
+	var digits = 0;
+	var scanning = true;
+	while scanning {
+		if i >= n {
+			scanning = false;
+		} else {
+			val b = core.string_byte_at(headers, i);
+			if b >= 48 and b <= 57 {
+				value = value * 10 + (cast<Int>(b) - 48);
+				digits = digits + 1;
+				i = i + 1;
+			} else {
+				scanning = false;
+			}
+		}
+	}
+	if digits == 0 { return -1; }
+	return value;
+}
+
+// Read exactly ONE complete HTTP message: the header block, then precisely
+// Content-Length body bytes.
+//
+// Stopping at `\r\n\r\n` is not good enough here. These scenarios send several
+// requests down one kept-alive socket, so a body left unread stays in the
+// stream and prepends itself to the next response — which would fail a
+// byte-parity assertion for a reason that has nothing to do with headers, and
+// would do so only under the timing where the body arrives in a later segment.
+// The test would be flaky in exactly the direction that hides framing bugs.
+//
+// Deliberately NOT read-to-EOF: on a kept-alive socket there is no EOF, and
+// this test has to observe the socket staying open.
+fn _read_response(stream: &mut net.TcpStream, timeout: conc.Duration) nothrow -> String {
+	var collected: Array<Byte> = [];
+	var done = false;
+	var rounds = 0;
+	while !done {
+		var rbuf = io.buffer(4096);
+		match stream.read(rbuf, timeout) {
+			core.Result::Err(_) => { done = true; },
+			core.Result::Ok(n) => {
+				if n == 0 {
+					done = true;
+				} else {
+					var j = 0;
+					while j < n {
+						collected.push(io.buffer_read(&mut rbuf, j));
+						j = j + 1;
+					}
+					val so_far = _bytes_to_string(collected);
+					val sep = "\r\n\r\n";
+					val hdr_end = _index_of(so_far, sep, 0);
+					if hdr_end >= 0 {
+						val body_len = _content_length(_substring(so_far, 0, hdr_end));
+						if body_len < 0 {
+							// No Content-Length: nothing sound to wait for.
+							done = true;
+						} else {
+							val want = hdr_end + sep.byte_length() + body_len;
+							if collected.len >= want { done = true; }
+						}
+					}
+				}
+			}
+		}
+		rounds = rounds + 1;
+		if rounds > 8 { done = true; }
+	}
+	return _bytes_to_string(collected);
+}
+
+pub fn main() nothrow -> Int {
+	val timeout = conc.Duration(millis = 5000);
+
+	var b = rest.new_app_builder();
+	rest.bind(b, "127.0.0.1", 0);
+
+	match rest.build_app(move b) {
+		core.Result::Err(_) => {
+			console.println("FAIL: build_app");
+			return 1;
+		},
+		core.Result::Ok(a) => {
+			var app = move a;
+			match rest.add_route(app, "GET", "/close", core.callback2(_close_header_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /close");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_route(app, "GET", "/plain", core.callback2(_plain_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /plain");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_route(app, "GET", "/cookies", core.callback2(_cookies_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /cookies");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_route(app, "GET", "/empty", core.callback2(_empty_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /empty");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_route(app, "GET", "/framing", core.callback2(_framing_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /framing");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+
+			match rest.start(move app, timeout) {
+				core.Result::Err(e) => {
+					console.println("FAIL: start: " + e.message);
+					return 3;
+				},
+				core.Result::Ok(rs) => {
+					var running = move rs;
+					val port = rest.server_port(running);
+
+					var addr = net.socket_addr("127.0.0.1", port);
+					match net.connect(addr, timeout) {
+						core.Result::Err(_) => {
+							console.println("FAIL: connect");
+							val _ = rest.shutdown(running);
+							return 4;
+						},
+						core.Result::Ok(conn) => {
+							var stream = move conn;
+
+							val req_close = "GET /close HTTP/1.1\r\nHost: localhost\r\n\r\n";
+							if !_write_request(stream, req_close, timeout) {
+								console.println("FAIL: write /close");
+								val _ = stream.close(timeout);
+								val _ = rest.shutdown(running);
+								return 5;
+							}
+
+							val resp_str = _read_response(stream, timeout);
+							val headers = _header_block(resp_str);
+
+							val s_200 = "HTTP/1.1 200 OK";
+							if !_contains(headers, s_200) {
+								console.println("FAIL: expected 200, got: " + resp_str);
+								val _ = stream.close(timeout);
+								val _ = rest.shutdown(running);
+								return 6;
+							}
+
+							// Invariant part 1: exactly one Connection field.
+							val conn_field = "\r\nConnection: ";
+							val conn_count = _count_occurrences(headers, conn_field);
+							if conn_count != 1 {
+								console.println("FAIL: expected exactly 1 Connection header, saw " + fmt.format_int(conn_count));
+								console.println("      header block was:");
+								console.println(headers);
+								val _ = stream.close(timeout);
+								val _ = rest.shutdown(running);
+								return 7;
+							}
+
+							// Invariant part 2: the advertised framing is the
+							// real framing. Reuse the same socket and see.
+							val close_field = "\r\nConnection: close";
+							val advertised_close = _contains(headers, close_field);
+
+							val req_plain = "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n";
+							val wrote_second = _write_request(stream, req_plain, timeout);
+							var served_second = false;
+							if wrote_second {
+								val second = _read_response(stream, timeout);
+								val ok_line = "HTTP/1.1 200 OK";
+								served_second = _contains(second, ok_line);
+							}
+
+							val _ = stream.close(timeout);
+
+							if advertised_close and served_second {
+								console.println("FAIL: response advertised 'Connection: close' but the socket served another request");
+								val _ = rest.shutdown(running);
+								return 8;
+							}
+							if !advertised_close and !served_second {
+								console.println("FAIL: response advertised 'Connection: keep-alive' but the socket did not serve another request");
+								val _ = rest.shutdown(running);
+								return 9;
+							}
+
+							// Boundary: the remaining server-owned framing fields.
+							match net.connect(addr, timeout) {
+								core.Result::Err(_) => {
+									console.println("FAIL: connect (framing)");
+									val _ = rest.shutdown(running);
+									return 10;
+								},
+								core.Result::Ok(conn2) => {
+									var stream2 = move conn2;
+									val req_framing = "GET /framing HTTP/1.1\r\nHost: localhost\r\n\r\n";
+									if !_write_request(stream2, req_framing, timeout) {
+										console.println("FAIL: write /framing");
+										val _ = stream2.close(timeout);
+										val _ = rest.shutdown(running);
+										return 11;
+									}
+									val resp2 = _read_response(stream2, timeout);
+									val headers2 = _header_block(resp2);
+									val _ = stream2.close(timeout);
+
+									val cl_field = "\r\nContent-Length: ";
+									val cl_count = _count_occurrences(headers2, cl_field);
+									if cl_count != 1 {
+										console.println("FAIL: expected exactly 1 Content-Length header, saw " + fmt.format_int(cl_count));
+										console.println(headers2);
+										val _ = rest.shutdown(running);
+										return 12;
+									}
+									val ct_field = "\r\nContent-Type: ";
+									val ct_count = _count_occurrences(headers2, ct_field);
+									if ct_count != 1 {
+										console.println("FAIL: expected exactly 1 Content-Type header, saw " + fmt.format_int(ct_count));
+										console.println(headers2);
+										val _ = rest.shutdown(running);
+										return 13;
+									}
+									val te_field = "\r\nTransfer-Encoding: ";
+									val te_count = _count_occurrences(headers2, te_field);
+									if te_count != 0 {
+										console.println("FAIL: application Transfer-Encoding reached the wire, saw " + fmt.format_int(te_count));
+										console.println(headers2);
+										val _ = rest.shutdown(running);
+										return 14;
+									}
+									// The server's own Content-Length must still describe the
+									// real body, not the application's bogus 999.
+									val bogus = "\r\nContent-Length: 999";
+									if _contains(headers2, bogus) {
+										console.println("FAIL: application Content-Length overwrote the server's");
+										val _ = rest.shutdown(running);
+										return 15;
+									}
+								}
+							}
+
+							// Headerless byte parity, and ordered duplicates, on the wire.
+							// Full-response comparison — this is the assertion that can
+							// honestly claim "byte-identical to today" for a headerless
+							// response, so it compares every byte rather than counting.
+							match net.connect(addr, timeout) {
+								core.Result::Err(_) => {
+									console.println("FAIL: connect (parity)");
+									val _ = rest.shutdown(running);
+									return 16;
+								},
+								core.Result::Ok(conn3) => {
+									var stream3 = move conn3;
+									val req_plain2 = "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n";
+									if !_write_request(stream3, req_plain2, timeout) {
+										console.println("FAIL: write /plain (parity)");
+										val _ = stream3.close(timeout);
+										val _ = rest.shutdown(running);
+										return 17;
+									}
+									val plain_resp = _read_response(stream3, timeout);
+									val want_plain = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}";
+									if plain_resp != want_plain {
+										console.println("FAIL: headerless response bytes changed");
+										console.println("  got:      " + plain_resp);
+										console.println("  expected: " + want_plain);
+										val _ = stream3.close(timeout);
+										val _ = rest.shutdown(running);
+										return 18;
+									}
+
+									val req_cookies = "GET /cookies HTTP/1.1\r\nHost: localhost\r\n\r\n";
+									if !_write_request(stream3, req_cookies, timeout) {
+										console.println("FAIL: write /cookies");
+										val _ = stream3.close(timeout);
+										val _ = rest.shutdown(running);
+										return 19;
+									}
+									val cookie_resp = _read_response(stream3, timeout);
+									val want_cookies = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nRetry-After: 30\r\n\r\n{}";
+									if cookie_resp != want_cookies {
+										console.println("FAIL: ordered duplicates or rejected-header isolation");
+										console.println("  got:      " + cookie_resp);
+										console.println("  expected: " + want_cookies);
+										val _ = stream3.close(timeout);
+										val _ = rest.shutdown(running);
+										return 20;
+									}
+
+									// Bodyless case, third message on the SAME kept-alive socket —
+									// which is also what proves the reader consumed the two previous
+									// bodies instead of leaving them to prepend themselves here.
+									val req_empty = "GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\n";
+									if !_write_request(stream3, req_empty, timeout) {
+										console.println("FAIL: write /empty");
+										val _ = stream3.close(timeout);
+										val _ = rest.shutdown(running);
+										return 21;
+									}
+									val empty_resp = _read_response(stream3, timeout);
+									val _ = stream3.close(timeout);
+									val want_empty = "HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+									if empty_resp != want_empty {
+										console.println("FAIL: bodyless response framing");
+										console.println("  got:      " + empty_resp);
+										console.println("  expected: " + want_empty);
+										val _ = rest.shutdown(running);
+										return 22;
+									}
+								}
+							}
+						}
+					}
+
+					match rest.shutdown(running) {
+					core.Result::Err(e) => {
+						console.println("FAIL: shutdown: " + e.message);
+						return 23;
+						},
+						core.Result::Ok(_) => {
+							console.println("response header framing e2e: passed");
+							return 0;
+						}
+					}
+				}
+			}
+		}
+	}
+}

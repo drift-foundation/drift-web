@@ -1,0 +1,14 @@
+module spike.consumer;
+
+import std.console as console;
+import spike.headers as h;
+
+pub fn main() nothrow -> Int {
+	var k: Array<String> = [];
+	var v: Array<String> = [];
+	k.push("A"); k.push("B");
+	v.push("only-one");
+	val bad = h.HeaderPairs(keys = move k, values = move v);
+	console.println("constructed mismatched carrier from a foreign module");
+	return 0;
+}

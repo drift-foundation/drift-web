@@ -1,0 +1,295 @@
+module web.rest.tests.e2e.response_header_framing_test;
+
+import std.core as core;
+import std.io as io;
+import std.net as net;
+import std.concurrent as conc;
+import std.console as console;
+import std.format as fmt;
+import web.rest as rest;
+
+// Response framing invariant: a response carries EXACTLY ONE `Connection`
+// header, and its value agrees with what the server actually does with the
+// socket.
+//
+// The server owns `Connection` — it emits `keep-alive` or `close` from the
+// request's own framing, and drives the socket's lifetime from the same
+// decision. An application that sets a `Connection` response header must not
+// be able to add a second, contradicting field, and must not be able to make
+// the advertised framing disagree with the real one.
+//
+// Phrased as one invariant rather than "must say close" on purpose: once
+// application `Connection` is rejected, nothing is advertised on this path at
+// all, so a value assertion would be wrong. "One field, and it tells the
+// truth" is correct before and after.
+//
+// The handler below sets the header through today's mutator and discards the
+// return value, so this file stays valid if that mutator later returns a
+// Result.
+
+fn _close_header_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var resp = rest.json_response(200, "{\"closed\":true}");
+	rest.with_response_header(resp, "Connection", "close");
+	return core.Result::Ok(move resp);
+}
+
+fn _plain_handler(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	return core.Result::Ok(rest.json_response(200, "{\"ok\":true}"));
+}
+
+fn _to_bytes(s: &String) nothrow -> Array<Byte> {
+	var out: Array<Byte> = [];
+	var i = 0;
+	val n = s.byte_length();
+	while i < n {
+		out.push(core.string_byte_at(s, i));
+		i = i + 1;
+	}
+	return move out;
+}
+
+fn _bytes_to_string(raw: &Array<Byte>) nothrow -> String {
+	val n = raw.len;
+	if n == 0 { return ""; }
+	var b = io.buffer(n);
+	var i = 0;
+	while i < n {
+		io.buffer_write(&mut b, i, raw[i]);
+		i = i + 1;
+	}
+	return core.string_from_utf8_bytes(io.buffer_ptr(&b), n);
+}
+
+fn _substring(s: &String, start: Int, end: Int) nothrow -> String {
+	val n = end - start;
+	if n <= 0 { return ""; }
+	var b = io.buffer(n);
+	var i = 0;
+	while i < n {
+		io.buffer_write(&mut b, i, core.string_byte_at(s, start + i));
+		i = i + 1;
+	}
+	return core.string_from_utf8_bytes(io.buffer_ptr(&b), n);
+}
+
+fn _index_of(haystack: &String, needle: &String, from: Int) nothrow -> Int {
+	val h_len = haystack.byte_length();
+	val n_len = needle.byte_length();
+	if n_len == 0 { return -1; }
+	if n_len > h_len { return -1; }
+	var i = from;
+	val limit = h_len - n_len + 1;
+	while i < limit {
+		var matched = true;
+		var j = 0;
+		while j < n_len {
+			if core.string_byte_at(haystack, i + j) != core.string_byte_at(needle, j) {
+				matched = false;
+				j = n_len;
+			} else {
+				j = j + 1;
+			}
+		}
+		if matched { return i; }
+		i = i + 1;
+	}
+	return -1;
+}
+
+fn _contains(haystack: &String, needle: &String) nothrow -> Bool {
+	return _index_of(haystack, needle, 0) >= 0;
+}
+
+fn _count_occurrences(haystack: &String, needle: &String) nothrow -> Int {
+	var count = 0;
+	var pos = 0;
+	var searching = true;
+	while searching {
+		val hit = _index_of(haystack, needle, pos);
+		if hit < 0 {
+			searching = false;
+		} else {
+			count = count + 1;
+			pos = hit + needle.byte_length();
+		}
+	}
+	return count;
+}
+
+// Header block only: the body must never contribute to a header count.
+fn _header_block(resp: &String) nothrow -> String {
+	val sep = "\r\n\r\n";
+	val end = _index_of(resp, sep, 0);
+	if end < 0 { return _substring(resp, 0, resp.byte_length()); }
+	return _substring(resp, 0, end);
+}
+
+fn _write_request(stream: &mut net.TcpStream, raw: &String, timeout: conc.Duration) nothrow -> Bool {
+	val req_bytes = _to_bytes(raw);
+	var wbuf = io.buffer(req_bytes.len);
+	var i = 0;
+	while i < req_bytes.len {
+		io.buffer_write(&mut wbuf, i, req_bytes[i]);
+		i = i + 1;
+	}
+	match stream.write(wbuf, timeout) {
+		core.Result::Err(_) => { return false; },
+		core.Result::Ok(_) => { return true; }
+	}
+	return false;
+}
+
+// Read until the header terminator is present, or the peer stops talking.
+// Deliberately NOT read-to-EOF: on a kept-alive socket there is no EOF, and
+// this test has to observe the socket staying open.
+fn _read_response(stream: &mut net.TcpStream, timeout: conc.Duration) nothrow -> String {
+	var collected: Array<Byte> = [];
+	var done = false;
+	var rounds = 0;
+	while !done {
+		var rbuf = io.buffer(4096);
+		match stream.read(rbuf, timeout) {
+			core.Result::Err(_) => { done = true; },
+			core.Result::Ok(n) => {
+				if n == 0 {
+					done = true;
+				} else {
+					var j = 0;
+					while j < n {
+						collected.push(io.buffer_read(&mut rbuf, j));
+						j = j + 1;
+					}
+					val so_far = _bytes_to_string(collected);
+					val sep = "\r\n\r\n";
+					if _contains(so_far, sep) { done = true; }
+				}
+			}
+		}
+		rounds = rounds + 1;
+		if rounds > 8 { done = true; }
+	}
+	return _bytes_to_string(collected);
+}
+
+pub fn main() nothrow -> Int {
+	val timeout = conc.Duration(millis = 5000);
+
+	var b = rest.new_app_builder();
+	rest.bind(b, "127.0.0.1", 0);
+
+	match rest.build_app(move b) {
+		core.Result::Err(_) => {
+			console.println("FAIL: build_app");
+			return 1;
+		},
+		core.Result::Ok(a) => {
+			var app = move a;
+			match rest.add_route(app, "GET", "/close", core.callback2(_close_header_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /close");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_route(app, "GET", "/plain", core.callback2(_plain_handler)) {
+				core.Result::Err(_) => {
+					console.println("FAIL: add_route /plain");
+					return 2;
+				},
+				core.Result::Ok(_) => {}
+			}
+
+			match rest.start(move app, timeout) {
+				core.Result::Err(e) => {
+					console.println("FAIL: start: " + e.message);
+					return 3;
+				},
+				core.Result::Ok(rs) => {
+					var running = move rs;
+					val port = rest.server_port(running);
+
+					var addr = net.socket_addr("127.0.0.1", port);
+					match net.connect(addr, timeout) {
+						core.Result::Err(_) => {
+							console.println("FAIL: connect");
+							val _ = rest.shutdown(running);
+							return 4;
+						},
+						core.Result::Ok(conn) => {
+							var stream = move conn;
+
+							val req_close = "GET /close HTTP/1.1\r\nHost: localhost\r\n\r\n";
+							if !_write_request(stream, req_close, timeout) {
+								console.println("FAIL: write /close");
+								val _ = stream.close(timeout);
+								val _ = rest.shutdown(running);
+								return 5;
+							}
+
+							val resp_str = _read_response(stream, timeout);
+							val headers = _header_block(resp_str);
+
+							val s_200 = "HTTP/1.1 200 OK";
+							if !_contains(headers, s_200) {
+								console.println("FAIL: expected 200, got: " + resp_str);
+								val _ = stream.close(timeout);
+								val _ = rest.shutdown(running);
+								return 6;
+							}
+
+							// Invariant part 1: exactly one Connection field.
+							val conn_field = "\r\nConnection: ";
+							val conn_count = _count_occurrences(headers, conn_field);
+							if conn_count != 1 {
+								console.println("FAIL: expected exactly 1 Connection header, saw " + fmt.format_int(conn_count));
+								console.println("      header block was:");
+								console.println(headers);
+								val _ = stream.close(timeout);
+								val _ = rest.shutdown(running);
+								return 7;
+							}
+
+							// Invariant part 2: the advertised framing is the
+							// real framing. Reuse the same socket and see.
+							val close_field = "\r\nConnection: close";
+							val advertised_close = _contains(headers, close_field);
+
+							val req_plain = "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n";
+							val wrote_second = _write_request(stream, req_plain, timeout);
+							var served_second = false;
+							if wrote_second {
+								val second = _read_response(stream, timeout);
+								val ok_line = "HTTP/1.1 200 OK";
+								served_second = _contains(second, ok_line);
+							}
+
+							val _ = stream.close(timeout);
+
+							if advertised_close and served_second {
+								console.println("FAIL: response advertised 'Connection: close' but the socket served another request");
+								val _ = rest.shutdown(running);
+								return 8;
+							}
+							if !advertised_close and !served_second {
+								console.println("FAIL: response advertised 'Connection: keep-alive' but the socket did not serve another request");
+								val _ = rest.shutdown(running);
+								return 9;
+							}
+						}
+					}
+
+					match rest.shutdown(running) {
+						core.Result::Err(e) => {
+							console.println("FAIL: shutdown: " + e.message);
+							return 10;
+						},
+						core.Result::Ok(_) => {
+							console.println("response header framing e2e: passed");
+							return 0;
+						}
+					}
+				}
+			}
+		}
+	}
+}

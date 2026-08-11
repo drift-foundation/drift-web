@@ -311,9 +311,14 @@ pub fn serve(a: app.App, listener: net.TcpListener, handle: ServerHandle, timeou
 										Optional::Some(parsed) => {
 											var p = move parsed;
 											val conn_close = p.conn_close == true;
-											var obytes = _dispatch_to_bytes(app_arc, move p, eid, conn_close);
-											conns[i].wbuf = move obytes;
-											conns[i].close_after = conn_close;
+											var out = _dispatch_to_bytes(app_arc, move p, eid, conn_close);
+											// `move out.bytes` is rejected — moving a projected
+											// place is not supported in v1; replace is the
+											// idiom used above for p.req.
+											val close_after = out.close_after;
+											var empty_wbuf: Array<Byte> = [];
+											conns[i].wbuf = mem.replace(out.bytes, move empty_wbuf);
+											conns[i].close_after = close_after;
 											requests_served = requests_served + 1;
 											progressed = true;
 										},
@@ -488,7 +493,16 @@ pub fn serve(a: app.App, listener: net.TcpListener, handle: ServerHandle, timeou
 // Dispatch one parsed request and return the serialized response bytes.
 // conn_close is read from the request by the caller (before `parsed` is moved
 // in) and threaded through so the serializer emits the right Connection header.
-fn _dispatch_to_bytes(app_arc: &conc.Arc<app.App>, parsed: http.ParsedRequest, event_id: &String, conn_close: Bool) nothrow -> Array<Byte> {
+// Carries the serialized response together with the ONE close decision that
+// produced it. Bytes and framing intent must not be able to disagree, so they
+// travel as one value: the same boolean is written into the Connection header
+// and assigned to the connection's lifetime by the caller.
+struct DispatchOut {
+	bytes: Array<Byte>,
+	close_after: Bool,
+}
+
+fn _dispatch_to_bytes(app_arc: &conc.Arc<app.App>, parsed: http.ParsedRequest, event_id: &String, conn_close: Bool) nothrow -> DispatchOut {
 	var p = move parsed;
 	var mut_req = mem.replace(p.req, request.new_request("", ""));
 	var resp_to_write = response.json_response(500, "");
@@ -497,5 +511,9 @@ fn _dispatch_to_bytes(app_arc: &conc.Arc<app.App>, parsed: http.ParsedRequest, e
 		core.Result::Ok(resp) => { resp_to_write = move resp; },
 		core.Result::Err(dispatch_err) => { resp_to_write = response.error_envelope(dispatch_err, event_id); }
 	}
-	return http.serialize_response(resp_to_write, conn_close);
+	// Computed once: the request's own framing, or the handler asking for
+	// close through the owned API. An application can no longer advertise a
+	// close the server does not honor, nor a keep-alive it does not keep.
+	val close_after = conn_close or response.response_wants_close(resp_to_write);
+	return DispatchOut(bytes = http.serialize_response(resp_to_write, close_after), close_after = close_after);
 }

@@ -1,0 +1,29 @@
+module main;
+
+pub error HeaderCarrier {
+	keys: Array<String>,
+	values: Array<String>,
+}
+
+fn raise_carrier() throws {
+	var keys: Array<String> = [];
+	var values: Array<String> = [];
+	keys.push("Retry-After");
+	values.push("30");
+	throw HeaderCarrier(keys = move keys, values = move values);
+}
+
+pub fn main() nothrow -> Int {
+	try {
+		raise_carrier();
+	} catch HeaderCarrier(e) {
+		if e.keys.len != 1 { return 1; }
+		if e.values.len != 1 { return 2; }
+		if e.keys[0] != "Retry-After" { return 3; }
+		if e.values[0] != "30" { return 4; }
+		return 0;
+	} catch {
+		return 5;
+	}
+	return 6;
+}

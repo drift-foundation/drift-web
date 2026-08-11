@@ -1,0 +1,419 @@
+module web.rest.tests.e2e.rest_error_headers_test;
+
+import std.core as core;
+import std.io as io;
+import std.net as net;
+import std.concurrent as conc;
+import std.console as console;
+import std.format as fmt;
+import web.rest as rest;
+import web.rest.errors as errors;
+import web.rest.events as events;
+
+// Error-carried headers on the real wire.
+//
+// The motivating case is a 503 with `Retry-After`: a client cannot honor a
+// backoff it never receives, so the header has to survive the whole error path
+// and arrive exactly once, alongside a truthful status line and the standard
+// envelope.
+//
+// Both error routes are asserted with the SAME expectations, because an
+// application should not have to know which one it is on:
+//   - returned: handler returns Result::Err(RestError)
+//   - thrown:   handler throws RestError and crosses _dispatch_throws
+// The thrown leg is the one that silently dropped fields before, so parity is
+// the assertion, not an afterthought.
+
+fn _svc_unavailable(retry: String) nothrow -> rest.RestError {
+	var e = rest.rest_error(503, rest.EVENT_UNAVAILABLE, "svc-unavailable", "try later");
+	val _r = rest.with_error_header(e, "Retry-After", move retry);
+	return move e;
+}
+
+// `throw` names an event of its defining module, so the thrown leg cannot
+// throw the value the returned leg builds. It reuses the same builder for the
+// carried encoding instead, which keeps the two routes genuinely equivalent
+// rather than two hand-written strings that could drift apart.
+fn _retry_headers_json(retry: String) nothrow -> String {
+	val e = _svc_unavailable(move retry);
+	return e.headers_json;
+}
+
+fn _returned_503(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	return core.Result::Err(_svc_unavailable("120"));
+}
+
+fn _thrown_503(req: &rest.Request, c: &mut rest.Context) -> rest.Response {
+	throw errors:RestError(status = 503, event = rest.EVENT_UNAVAILABLE, tag = "svc-unavailable", message = "try later", fields_json = "{}", headers_json = _retry_headers_json("120"));
+}
+
+// 422 exists to pin the reason phrase: before this slice `_reason_phrase` had
+// no 422, so a live consumer was already shipping `HTTP/1.1 422 Unknown`.
+fn _returned_422(req: &rest.Request, c: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
+	var e = rest.rest_error(422, rest.EVENT_REQUEST_INVALID, "scope-mismatch", "unprocessable");
+	return core.Result::Err(move e);
+}
+
+// A typed event carries no header state; it must convert headerless rather
+// than inventing any.
+fn _thrown_typed(req: &rest.Request, c: &mut rest.Context) -> rest.Response {
+	throw events:RestConflict(tag = "typed-conflict", message = "conflict", fields_json = "{}");
+}
+
+fn _to_bytes(s: &String) nothrow -> Array<Byte> {
+	var out: Array<Byte> = [];
+	var i = 0;
+	val n = s.byte_length();
+	while i < n {
+		out.push(core.string_byte_at(s, i));
+		i = i + 1;
+	}
+	return move out;
+}
+
+fn _bytes_to_string(raw: &Array<Byte>) nothrow -> String {
+	val n = raw.len;
+	if n == 0 { return ""; }
+	var b = io.buffer(n);
+	var i = 0;
+	while i < n {
+		io.buffer_write(&mut b, i, raw[i]);
+		i = i + 1;
+	}
+	return core.string_from_utf8_bytes(io.buffer_ptr(&b), n);
+}
+
+fn _substring(s: &String, start: Int, end: Int) nothrow -> String {
+	val n = end - start;
+	if n <= 0 { return ""; }
+	var b = io.buffer(n);
+	var i = 0;
+	while i < n {
+		io.buffer_write(&mut b, i, core.string_byte_at(s, start + i));
+		i = i + 1;
+	}
+	return core.string_from_utf8_bytes(io.buffer_ptr(&b), n);
+}
+
+fn _index_of(haystack: &String, needle: &String, from: Int) nothrow -> Int {
+	val h_len = haystack.byte_length();
+	val n_len = needle.byte_length();
+	if n_len == 0 { return -1; }
+	if n_len > h_len { return -1; }
+	var i = from;
+	val limit = h_len - n_len + 1;
+	while i < limit {
+		var matched = true;
+		var j = 0;
+		while j < n_len {
+			if core.string_byte_at(haystack, i + j) != core.string_byte_at(needle, j) {
+				matched = false;
+				j = n_len;
+			} else {
+				j = j + 1;
+			}
+		}
+		if matched { return i; }
+		i = i + 1;
+	}
+	return -1;
+}
+
+fn _contains(haystack: &String, needle: &String) nothrow -> Bool {
+	return _index_of(haystack, needle, 0) >= 0;
+}
+
+fn _count_occurrences(haystack: &String, needle: &String) nothrow -> Int {
+	var count = 0;
+	var pos = 0;
+	var searching = true;
+	while searching {
+		val hit = _index_of(haystack, needle, pos);
+		if hit < 0 {
+			searching = false;
+		} else {
+			count = count + 1;
+			pos = hit + needle.byte_length();
+		}
+	}
+	return count;
+}
+
+fn _header_block(resp: &String) nothrow -> String {
+	val sep = "\r\n\r\n";
+	val end = _index_of(resp, sep, 0);
+	if end < 0 { return _substring(resp, 0, resp.byte_length()); }
+	return _substring(resp, 0, end);
+}
+
+fn _body_of(resp: &String) nothrow -> String {
+	val sep = "\r\n\r\n";
+	val end = _index_of(resp, sep, 0);
+	if end < 0 { return ""; }
+	return _substring(resp, end + sep.byte_length(), resp.byte_length());
+}
+
+fn _content_length(headers: &String) nothrow -> Int {
+	val field = "\r\nContent-Length: ";
+	val at = _index_of(headers, field, 0);
+	if at < 0 { return -1; }
+	var i = at + field.byte_length();
+	val n = headers.byte_length();
+	var value = 0;
+	var digits = 0;
+	var scanning = true;
+	while scanning {
+		if i >= n {
+			scanning = false;
+		} else {
+			val b = core.string_byte_at(headers, i);
+			if b >= 48 and b <= 57 {
+				value = value * 10 + (cast<Int>(b) - 48);
+				digits = digits + 1;
+				i = i + 1;
+			} else {
+				scanning = false;
+			}
+		}
+	}
+	if digits == 0 { return -1; }
+	return value;
+}
+
+fn _write_request(stream: &mut net.TcpStream, raw: &String, timeout: conc.Duration) nothrow -> Bool {
+	val req_bytes = _to_bytes(raw);
+	var wbuf = io.buffer(req_bytes.len);
+	var i = 0;
+	while i < req_bytes.len {
+		io.buffer_write(&mut wbuf, i, req_bytes[i]);
+		i = i + 1;
+	}
+	match stream.write(wbuf, timeout) {
+		core.Result::Err(_) => { return false; },
+		core.Result::Ok(_) => { return true; }
+	}
+	return false;
+}
+
+// Reads exactly one complete message — header block plus Content-Length bytes
+// — so a body left in the socket cannot contaminate the next read on a
+// kept-alive connection.
+fn _read_response(stream: &mut net.TcpStream, timeout: conc.Duration) nothrow -> String {
+	var collected: Array<Byte> = [];
+	var done = false;
+	var rounds = 0;
+	while !done {
+		var rbuf = io.buffer(4096);
+		match stream.read(rbuf, timeout) {
+			core.Result::Err(_) => { done = true; },
+			core.Result::Ok(n) => {
+				if n == 0 {
+					done = true;
+				} else {
+					var j = 0;
+					while j < n {
+						collected.push(io.buffer_read(&mut rbuf, j));
+						j = j + 1;
+					}
+					val so_far = _bytes_to_string(collected);
+					val sep = "\r\n\r\n";
+					val hdr_end = _index_of(so_far, sep, 0);
+					if hdr_end >= 0 {
+						val body_len = _content_length(_substring(so_far, 0, hdr_end));
+						if body_len < 0 {
+							done = true;
+						} else {
+							val want = hdr_end + sep.byte_length() + body_len;
+							if collected.len >= want { done = true; }
+						}
+					}
+				}
+			}
+		}
+		rounds = rounds + 1;
+		if rounds > 8 { done = true; }
+	}
+	return _bytes_to_string(collected);
+}
+
+fn _fetch(addr: &net.SocketAddr, path: &String, timeout: conc.Duration) nothrow -> String {
+	match net.connect(addr, timeout) {
+		core.Result::Err(_) => { return ""; },
+		core.Result::Ok(conn) => {
+			var stream = move conn;
+			val req = "GET " + *path + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+			if !_write_request(stream, req, timeout) {
+				val _ = stream.close(timeout);
+				return "";
+			}
+			val resp = _read_response(stream, timeout);
+			val _ = stream.close(timeout);
+			return resp;
+		}
+	}
+}
+
+// The full 503 contract, applied identically to both error routes.
+fn _check_503(label: &String, resp: &String) nothrow -> Int {
+	val headers = _header_block(resp);
+
+	val status_line = "HTTP/1.1 503 Service Unavailable";
+	if !_contains(headers, status_line) {
+		console.println("FAIL " + *label + ": status line");
+		console.println(headers);
+		return 1;
+	}
+
+	val retry = "\r\nRetry-After: ";
+	val retry_count = _count_occurrences(headers, retry);
+	if retry_count != 1 {
+		console.println("FAIL " + *label + ": expected exactly 1 Retry-After, saw " + fmt.format_int(retry_count));
+		console.println(headers);
+		return 1;
+	}
+	// Terminated deliberately: a bare "Retry-After: 120" substring would also
+	// accept "Retry-After: 1200", which is a ten-times-longer backoff. Matched
+	// against the whole response rather than the header block, because custom
+	// headers are emitted last and the block itself ends without its CRLF.
+	val retry_value = "\r\nRetry-After: 120\r\n";
+	if !_contains(resp, retry_value) {
+		console.println("FAIL " + *label + ": Retry-After value");
+		console.println(headers);
+		return 1;
+	}
+
+	// No framing duplication: the server still owns these three.
+	val conn_field = "\r\nConnection: ";
+	if _count_occurrences(headers, conn_field) != 1 {
+		console.println("FAIL " + *label + ": Connection duplication");
+		console.println(headers);
+		return 1;
+	}
+	val cl_field = "\r\nContent-Length: ";
+	if _count_occurrences(headers, cl_field) != 1 {
+		console.println("FAIL " + *label + ": Content-Length duplication");
+		console.println(headers);
+		return 1;
+	}
+	val ct_field = "\r\nContent-Type: ";
+	if _count_occurrences(headers, ct_field) != 1 {
+		console.println("FAIL " + *label + ": Content-Type duplication");
+		console.println(headers);
+		return 1;
+	}
+
+	// Standard envelope, with the event constant this slice adds.
+	val body = _body_of(resp);
+	val want_head = "{\"event\":\"unavailable\",\"tag\":\"svc-unavailable\",\"event_id\":\"";
+	if !_contains(body, want_head) {
+		console.println("FAIL " + *label + ": envelope shape: " + body);
+		return 1;
+	}
+	val want_tail = "\",\"fields\":{}}";
+	if !_contains(body, want_tail) {
+		console.println("FAIL " + *label + ": envelope tail: " + body);
+		return 1;
+	}
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	val timeout = conc.Duration(millis = 5000);
+
+	var b = rest.new_app_builder();
+	rest.bind(b, "127.0.0.1", 0);
+
+	match rest.build_app(move b) {
+		core.Result::Err(_) => { console.println("FAIL: build_app"); return 1; },
+		core.Result::Ok(a) => {
+			var app = move a;
+			match rest.add_route(app, "GET", "/returned503", core.callback2(_returned_503)) {
+				core.Result::Err(_) => { console.println("FAIL: route /returned503"); return 2; },
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_throws_route(app, "GET", "/thrown503", core.callback_throw2(_thrown_503)) {
+				core.Result::Err(_) => { console.println("FAIL: route /thrown503"); return 2; },
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_route(app, "GET", "/unprocessable", core.callback2(_returned_422)) {
+				core.Result::Err(_) => { console.println("FAIL: route /unprocessable"); return 2; },
+				core.Result::Ok(_) => {}
+			}
+			match rest.add_throws_route(app, "GET", "/typed", core.callback_throw2(_thrown_typed)) {
+				core.Result::Err(_) => { console.println("FAIL: route /typed"); return 2; },
+				core.Result::Ok(_) => {}
+			}
+
+			match rest.start(move app, timeout) {
+				core.Result::Err(e) => { console.println("FAIL: start: " + e.message); return 3; },
+				core.Result::Ok(rs) => {
+					var running = move rs;
+					val port = rest.server_port(running);
+					var addr = net.socket_addr("127.0.0.1", port);
+					var fails = 0;
+
+					val p1 = "/returned503";
+					val r1 = _fetch(addr, p1, timeout);
+					val l1 = "returned 503";
+					fails = fails + _check_503(l1, r1);
+
+					val p2 = "/thrown503";
+					val r2 = _fetch(addr, p2, timeout);
+					val l2 = "thrown 503";
+					fails = fails + _check_503(l2, r2);
+
+					// Parity, stated as bytes: the only difference between the
+					// two routes is which pathway produced them, so once the
+					// event_id is set aside their header blocks must agree.
+					val h1 = _header_block(r1);
+					val h2 = _header_block(r2);
+					if h1 != h2 {
+						console.println("FAIL: returned and thrown header blocks differ");
+						console.println("  returned: " + h1);
+						console.println("  thrown:   " + h2);
+						fails = fails + 1;
+					}
+
+					val p3 = "/unprocessable";
+					val r3 = _fetch(addr, p3, timeout);
+					val h3 = _header_block(r3);
+					val want422 = "HTTP/1.1 422 Unprocessable Content";
+					if !_contains(h3, want422) {
+						console.println("FAIL: 422 reason phrase");
+						console.println(h3);
+						fails = fails + 1;
+					}
+
+					// A typed event carries no headers and must not acquire any.
+					val p4 = "/typed";
+					val r4 = _fetch(addr, p4, timeout);
+					val h4 = _header_block(r4);
+					val want409 = "HTTP/1.1 409 Conflict";
+					if !_contains(h4, want409) {
+						console.println("FAIL: typed event status line");
+						console.println(h4);
+						fails = fails + 1;
+					}
+					val retry_any = "\r\nRetry-After: ";
+					if _count_occurrences(h4, retry_any) != 0 {
+						console.println("FAIL: typed event acquired a header");
+						console.println(h4);
+						fails = fails + 1;
+					}
+
+					match rest.shutdown(running) {
+						core.Result::Err(e) => { console.println("FAIL: shutdown: " + e.message); return 4; },
+						core.Result::Ok(_) => {
+							if fails != 0 {
+								console.println("rest error headers e2e: " + fmt.format_int(fails) + " failure(s)");
+								return 5;
+							}
+							console.println("rest error headers e2e: passed");
+							return 0;
+						}
+					}
+				}
+			}
+		}
+	}
+}

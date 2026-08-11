@@ -46,10 +46,21 @@ fn _small_handler(req: &rest.Request, ctx: &mut rest.Context) nothrow -> core.Re
 	return core.Result::Ok(rest.json_response(200, body));
 }
 
-// Returns response with Connection: close header.
+// Asks the server to close the connection after this response.
+//
+// This used to write a `Connection: close` header directly. That was never a
+// contract: the server emits its own `Connection` unconditionally, so the
+// response carried TWO contradicting fields, and the server kept the socket
+// open because its close decision came from the request alone. The client
+// happened to act on the value, so the scenario below passed while the wire
+// was malformed and the server disagreed with what it advertised.
+//
+// `close_response_connection` is the supported path — one close decision
+// drives both the emitted header and the socket lifetime — so this scenario
+// now exercises a real server close instead of client leniency.
 fn _close_handler(req: &rest.Request, ctx: &mut rest.Context) nothrow -> core.Result<rest.Response, rest.RestError> {
 	var resp = rest.json_response(200, "{\"closed\":true}");
-	rest.with_response_header(resp, "Connection", "close");
+	rest.close_response_connection(resp);
 	return core.Result::Ok(move resp);
 }
 

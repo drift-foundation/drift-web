@@ -2,7 +2,7 @@
 
 Audience: application developers integrating `web.rest`.
 
-Status: refreshed for `web.rest` 0.4. Code examples use the real public API (free functions on `rest`, e.g. `rest.add_middleware(app, mw)`).
+Status: refreshed for `web.rest` 0.7. Code examples use the real public API (free functions on `rest`, e.g. `rest.add_middleware(app, mw)`).
 
 ## Design Intent
 
@@ -181,6 +181,77 @@ Validation example:
 ```
 
 No localized English message is required in client payload by default.
+
+## Response Headers (0.7)
+
+The server owns response framing. `Connection`, `Content-Length`, `Content-Type`,
+`Transfer-Encoding`, `Trailer`, `TE`, `Upgrade`, `Keep-Alive` and `Proxy-Connection` are written or
+governed by web-rest itself, so an application copy of one would put a second, contradicting field on
+the wire — the response-splitting and request-smuggling class, not untidy output. Setting any of them
+is rejected rather than appended.
+
+Application headers therefore go through a validating mutator that reports rejection instead of
+silently accepting it:
+
+```drift
+var resp = rest.json_response(200, body);
+match rest.with_response_header(resp, "Set-Cookie", "sid=abc; Path=/") {
+	core.Result::Err(e) => { /* e.tag, e.name */ },
+	core.Result::Ok(_) => {}
+}
+```
+
+`HeaderError` carries a stable `tag` and the offending header `name`. The tag values are:
+
+| tag | meaning |
+| --- | --- |
+| `invalid-header-name` | not a valid RFC 9110 token (empty, space, colon, non-ASCII, …) |
+| `invalid-header-value` | contains NUL, CR, LF, another C0 control, or DEL |
+| `server-owned-header` | a name web-rest owns; see the list above |
+
+Precedence is first-match in that order, so a malformed name reports as malformed even when it looks
+reserved. The rejected *value* is never copied into the error. Values may be empty, may contain SP
+and HTAB, and may carry UTF-8 above ASCII; leading and trailing spaces are preserved rather than
+stripped. `Set-Cookie` is deliberately not reserved — duplicates and their order are preserved
+exactly.
+
+### Closing the connection
+
+Do not write `Connection: close`. Ask the server:
+
+```drift
+rest.close_response_connection(resp);
+```
+
+One decision drives both the emitted `Connection` header and the socket's lifetime, so the response
+cannot advertise a close the server does not honor, nor a keep-alive it does not keep.
+
+### Headers on errors
+
+Errors carry headers the same way, through the same policy, and they survive on **both** error
+routes — the returned `Result::Err(RestError)` and the thrown `RestError` crossing the dispatch
+boundary:
+
+```drift
+var err = rest.rest_error(503, rest.EVENT_UNAVAILABLE, "svc-unavailable", "try later");
+match rest.with_error_header(err, "Retry-After", "120") {
+	core.Result::Err(e) => { /* e.tag, e.name */ },
+	core.Result::Ok(_) => {}
+}
+return core.Result::Err(move err);
+```
+
+`with_error_header` is atomic on failure: an invalid or reserved pair leaves the error's existing
+header state byte-for-byte unchanged, so one fumbled header does not discard the ones already set.
+`Retry-After` is deliberately not reserved, since the 503 contract depends on it.
+
+Typed events (`RestBadRequest`, `RestConflict`, …) carry no header state and convert headerless.
+
+### Status vocabulary
+
+`EVENT_UNAVAILABLE` (`"unavailable"`) joins the existing event constants, and the status line now
+spells `422 Unprocessable Content` and `503 Service Unavailable` rather than falling back to
+`Unknown`.
 
 ## Routing Policy (Pinned)
 

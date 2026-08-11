@@ -1,0 +1,28 @@
+module spike;
+
+import std.core as core;
+import std.console as console;
+
+pub error E5 {
+	status: Int,
+	msg: String,
+	flag: Bool,
+}
+
+fn thrower() throws -> Int {
+	throw E5(status = 503, msg = "hdrs", flag = true);
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	try {
+		val x = thrower();
+		console.println("no throw");
+	} catch spike:E5(e) {
+		val re = E5(status = e.status, msg = e.msg, flag = e.flag);
+		console.println(re.msg);
+	} catch {
+		console.println("other");
+	}
+	return 0;
+}

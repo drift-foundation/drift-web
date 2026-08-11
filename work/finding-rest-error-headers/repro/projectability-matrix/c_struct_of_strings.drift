@@ -1,0 +1,20 @@
+module spike;
+
+import std.core as core;
+import std.console as console;
+
+pub struct Pair {
+	pub k: String,
+	pub v: String,
+}
+
+pub error E3 {
+	status: Int,
+	p: Pair,
+}
+
+pub fn main() nothrow -> Int {
+	val e = E3(status = 503, p = Pair(k = "Retry-After", v = "30"));
+	console.println("ok");
+	return 0;
+}

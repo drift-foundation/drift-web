@@ -31,7 +31,7 @@
       "kind": "package",
       "name": "web-rest",
       "module_namespace": "web.rest",
-      "version": "0.6.5",
+      "version": "0.7.0",
       "description": "HTTP/1.1 REST server with routing, route-group guards, wrapping middleware, and per-request typed Context slot map",
       "entry_module": "packages/web-rest/src/lib.drift",
       "modules": [
@@ -40,6 +40,7 @@
         "packages/web-rest/src/context.drift",
         "packages/web-rest/src/errors.drift",
         "packages/web-rest/src/events.drift",
+        "packages/web-rest/src/headers.drift",
         "packages/web-rest/src/http.drift",
         "packages/web-rest/src/json_extract.drift",
         "packages/web-rest/src/jwt_guard.drift",

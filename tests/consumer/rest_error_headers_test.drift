@@ -1,0 +1,100 @@
+module consumer.rest_error_headers_test;
+
+import std.core as core;
+import std.console as console;
+import web.rest as rest;
+
+// Consumer-path regression for the error-header API, compiled against the
+// published web-rest artifact rather than package source.
+//
+// This is the surface question, not the behavior question: behavior is pinned
+// by the package's own unit and e2e tests. What only a consumer build can
+// prove is that an application which never imports an internal module can
+// still reach everything the contract promises — the mutator, the error type
+// it returns, the tag values it matches on, and the new event constant.
+//
+// `HeaderError` matters most here. It is declared in `web.rest.headers`, which
+// consumers do not import; if the facade alias did not carry it, this file
+// would not compile even though the package's own tests pass.
+
+fn _expect(label: &String, cond: Bool) nothrow -> Int {
+	if cond { return 0; }
+	console.println("FAIL: " + *label);
+	return 1;
+}
+
+pub fn main() nothrow -> Int {
+	var fails = 0;
+
+	// The 503 + Retry-After shape DriftQuery needs, built entirely through the
+	// facade.
+	var err = rest.rest_error(503, rest.EVENT_UNAVAILABLE, "svc-unavailable", "try later");
+	match rest.with_error_header(err, "Retry-After", "120") {
+		core.Result::Err(e) => {
+			console.println("FAIL: valid header rejected with " + e.tag);
+			fails = fails + 1;
+		},
+		core.Result::Ok(_) => {}
+	}
+
+	// The rejection is matchable as a typed error from a consumer, and its tag
+	// is readable. A consumer that cannot branch on this has no way to tell a
+	// programming mistake from a policy rejection.
+	match rest.with_error_header(err, "Connection", "close") {
+		core.Result::Ok(_) => {
+			console.println("FAIL: reserved name accepted");
+			fails = fails + 1;
+		},
+		core.Result::Err(e) => {
+			val l1 = "reserved-name tag is the promised value";
+			fails = fails + _expect(l1, e.tag == "server-owned-header");
+			val l2 = "HeaderError names the offending header";
+			fails = fails + _expect(l2, e.name == "Connection");
+		}
+	}
+
+	match rest.with_error_header(err, "X-Test", "a\r\nInjected: yes") {
+		core.Result::Ok(_) => {
+			console.println("FAIL: CRLF value accepted");
+			fails = fails + 1;
+		},
+		core.Result::Err(e) => {
+			val l = "invalid-value tag is the promised value";
+			fails = fails + _expect(l, e.tag == "invalid-header-value");
+		}
+	}
+
+	// The response-header mutator shares the policy and the error type.
+	var resp = rest.json_response(200, "{}");
+	match rest.with_response_header(resp, "Set-Cookie", "sid=abc; Path=/") {
+		core.Result::Err(e) => {
+			console.println("FAIL: Set-Cookie rejected with " + e.tag);
+			fails = fails + 1;
+		},
+		core.Result::Ok(_) => {}
+	}
+	match rest.with_response_header(resp, "Content-Length", "0") {
+		core.Result::Ok(_) => {
+			console.println("FAIL: reserved Content-Length accepted");
+			fails = fails + 1;
+		},
+		core.Result::Err(e) => {
+			val l = "response mutator uses the same tag vocabulary";
+			fails = fails + _expect(l, e.tag == "server-owned-header");
+		}
+	}
+
+	// The server-owned close API is reachable too — an application must never
+	// need to write a Connection header to close a connection.
+	rest.close_response_connection(resp);
+
+	val l = "EVENT_UNAVAILABLE is the promised value";
+	fails = fails + _expect(l, rest.EVENT_UNAVAILABLE == "unavailable");
+
+	if fails != 0 {
+		console.println("consumer rest error headers: FAILED");
+		return 1;
+	}
+	console.println("consumer rest error headers: passed");
+	return 0;
+}

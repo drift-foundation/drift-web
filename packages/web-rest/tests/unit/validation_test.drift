@@ -223,7 +223,7 @@ fn scenario_error_envelope_empty_fields() nothrow -> Int {
 // MUST fall back to "{}" and still emit a well-formed envelope.
 
 fn scenario_error_envelope_fields_json_not_json() nothrow -> Int {
-	val err = rest.RestError(status = 400, event = "request-invalid", tag = "x", message = "y", fields_json = "this is not json");
+	val err = rest.RestError(status = 400, event = "request-invalid", tag = "x", message = "y", fields_json = "this is not json", headers_json = "[]");
 	val event_id = "evt-bad-1";
 	val resp = rest.error_envelope(err, event_id);
 	if resp.status != 400 { return 1001; }
@@ -246,7 +246,7 @@ fn scenario_error_envelope_fields_json_not_json() nothrow -> Int {
 }
 
 fn scenario_error_envelope_fields_json_is_array() nothrow -> Int {
-	val err = rest.RestError(status = 400, event = "request-invalid", tag = "x", message = "y", fields_json = "[1,2,3]");
+	val err = rest.RestError(status = 400, event = "request-invalid", tag = "x", message = "y", fields_json = "[1,2,3]", headers_json = "[]");
 	val event_id = "evt-bad-2";
 	val resp = rest.error_envelope(err, event_id);
 	if resp.status != 400 { return 1101; }
