@@ -121,8 +121,7 @@ Review findings are tracked as dedicated subfolders under `work/`, one per findi
 	- Keep nesting to at most two child levels. If a deeper child appears, or a child becomes independently scheduled or may outlive its parent, promote it to `work/finding-<child-slug>/` and update all live references; do not leave an alias/stub behind.
 	- A parent cannot be deleted while it contains an open child finding. Close every child first or promote the open children before parent cleanup.
 - Each review pass of a finding is journaled in that finding's root as `review-YYYY-MM-DDTHH-MM-SSZ.md`, using UTC (for example, `review-2026-08-03T14-00-33Z.md`). Reviews are append-only history: never edit or delete an earlier review file; the newest file is the review to answer. The implementer records its response/outcome and the current awaiting-review, changes-requested, or signed-off state in `PROGRESS.md`, leaving the review file itself untouched. Child findings use the same convention in their own root.
-- Finding handoffs must use Baton. Before publishing or consuming a handoff, locate the locally deployed Baton distribution and read its `AGENTS-MAILBOX-PROTO.md` in full. The deployment supplies the executable and explicit absolute config path; never infer or hard-code either.
-- This project's Baton identities are `web.reviewer` for the reviewer and `web.implementer` for the implementer. Resolve role-only instructions to those identities; do not substitute a participant from another domain.
+- Each finding being worked on is a Baton Job whose objective names its folder. Handoffs between implementer and reviewer are recorded on that Job, as phase notes on a host Run or phase results on a managed Run; the evidence stays in the finding folder. See "Working with Baton" below.
 - `PROGRESS.md` has a single writer: the implementer. The reviewer never updates it — reviewer input goes exclusively into `review-*.md` files and other evidence/repro material. One owner per channel keeps the status trail unambiguous: `PROGRESS.md` is always the implementer's claim of where things stand; `review-*.md` is always the reviewer's.
 - Finding folders are **ephemeral**: they are deleted after the branch merges to main and the resolution is closed. No permanent or residual reference may point at them — not from code comments, source, tests, runners, or tools. Anything a finding produces that must outlive the branch (regression tests, doc updates, refactor-trigger entries) lands in the tree proper before the folder is closed, phrased so it stands alone without the folder.
 
@@ -136,8 +135,19 @@ Project rules:
 
 - Git owner: only the project owner commits, branches, tags and pushes the protected repository. Agents prepare diffs and scripts.
 - Rulings: a decision for one Run is a thread ruling; owner decisions that span Jobs are appended, dated, to `work/RULINGS.md`.
-- Host work: file a Job and open a host Run before starting, and keep its phase notes current.
+- Host Run or worker pool: small jobs and short migrations may be done on the host; larger jobs go to the Baton worker pool. Say at the start which one you are using and why. The pool needs a review worker, a tier map and a worker image with the Drift toolchain before it can take managed Runs; `pool check` says whether it is ready.
+- Nothing happens to this repository without Baton. Every change has a Job before it starts, however small: source, tests, docs, agent rules, and the commit, tag and deploy steps of a release. For host work, open a host Run on that Job before starting and keep its phase notes current. If there is no Job, stop and file one first.
 - Tests: run `just check-one <test file>` while iterating, and `just test`, `just stress` and `just perf` before handoff, one gate at a time. Report collected and executed counts.
 - Shared machine: cap all work at 4 CPUs in total (`taskset -c 0-3`, `DRIFT_TEST_JOBS=4`). Keep scratch files under `work/scratch/` (ignored by Git), never in `~` or `/tmp`; point `TMPDIR` there when running the gates.
 - Records: finding records live under `work/finding-<slug>/`, as described above.
-- Mail and changes: the copilot keeps the `status --until-change` wait running, answers mail on the Job it arrived on, and waits again.
+- Mail and changes: the copilot keeps the `status --for-us --until-change` wait running for the whole session, answers mail on the Job it arrived on, and waits again. Finish (which archives) a mail Job once nothing is left to do on it.
+- Other teams: mail `drift` about compiler errors you cannot explain and suspected compiler defects, `net-tls` about that package, and `baton` about Baton itself.
+
+### Release order
+
+1. Bump the package versions in `drift/manifest.json` (patch only, unless the owner decides otherwise) and update `history.md` and the docs. Docs listed as package assets are part of the source content id, so finish them before the reseal.
+2. Run `just reseal`, then the gates.
+3. The owner commits, using a commit script the agent prepares.
+4. The owner tags that commit and pushes the tags, using a tag script the agent prepares: one annotated tag per package, `<package>-v<version>`.
+5. Run `just deploy` to staged. Published versions are immutable: never deploy the same version twice.
+6. Run `drift verify-package` on each package, check that its provenance names the tagged commit, and mail `drift` that the packages are staged.
