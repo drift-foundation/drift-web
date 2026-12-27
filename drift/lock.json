@@ -4,10 +4,10 @@
     "web-client": {
       "resolved": {
         "net-tls": {
-          "version": "0.6.4",
-          "sha256": "310e83bd400c818a1bf9c3e641f6ecfee7fdc534e4409a22c87138c6a71c0624",
+          "version": "0.6.5",
+          "sha256": "150491864d7916e7660b34f8a727b49396b15561a94b36e5f1141f9c83bc84ae",
           "author_key": "ed25519:6DSIXZVQiEPX1/4G95LcyZZRmuyqEeSTFiqQ4N+mjz0=",
-          "source_content_id": "sha256:77f86b3c309ee4da75b2761302cc4a19e8eb2417bfb0a4b143611f8fea6275cf",
+          "source_content_id": "sha256:539bd302ade5281e30516c6d71ec5493525fb5f5eaaf1e7a40c0bc82d0af8892",
           "source_attestation_key": "ed25519:6DSIXZVQiEPX1/4G95LcyZZRmuyqEeSTFiqQ4N+mjz0=",
           "dep_type": "direct"
         }
@@ -16,7 +16,7 @@
     "web-rest": {
       "resolved": {
         "web-jwt": {
-          "version": "0.5.4",
+          "version": "0.5.5",
           "sha256": "",
           "author_key": "",
           "source_content_id": "",

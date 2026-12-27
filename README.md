@@ -34,7 +34,7 @@ consumer setup, trust store configuration, and compilation instructions.
 ```bash
 # All recipes resolve driftc/drift from DRIFT_TOOLCHAIN_ROOT and packages
 # from DRIFT_PKG_ROOT. During certification point both at the staged lane:
-export DRIFT_TOOLCHAIN_ROOT=$HOME/opt/drift/staged/toolchain/drift-0.35.0+abi22
+export DRIFT_TOOLCHAIN_ROOT=$HOME/opt/drift/staged/toolchain/drift-0.40.0+abi23
 export DRIFT_PKG_ROOT=$HOME/opt/drift/staged/libs
 # Outside certification, use the certified snapshot instead:
 #   export DRIFT_TOOLCHAIN_ROOT=$HOME/opt/drift/certified/current/toolchain
@@ -45,10 +45,10 @@ just test                    # full test suite
 just deploy                  # build, sign, smoke, publish
 ```
 
-Requirements: `just`, `bash`, `driftc` (0.35.0+ / ABI 22),
-`DRIFT_SIGN_KEY_FILE` for deploy. ABI 22 changed the `String`
-representation: ABI 21 objects/packages cannot link against ABI 22
-artifacts and must be rebuilt. 0.33.91 additionally rejects redundant
+Requirements: `just`, `bash`, `driftc` (0.40.0+ / ABI 23),
+`DRIFT_SIGN_KEY_FILE` for deploy. ABI 23 changed the runtime boundary:
+ABI 22 objects/packages cannot link against ABI 23 artifacts and must
+be rebuilt. 0.33.91 and later reject redundant
 argument-position borrows (`E_REDUNDANT_ARG_BORROW`) — when a parameter
 is declared `&T`/`&mut T`, pass the value bare; the sources and docs
 use that spelling.

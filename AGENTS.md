@@ -125,3 +125,19 @@ Review findings are tracked as dedicated subfolders under `work/`, one per findi
 - This project's Baton identities are `web.reviewer` for the reviewer and `web.implementer` for the implementer. Resolve role-only instructions to those identities; do not substitute a participant from another domain.
 - `PROGRESS.md` has a single writer: the implementer. The reviewer never updates it — reviewer input goes exclusively into `review-*.md` files and other evidence/repro material. One owner per channel keeps the status trail unambiguous: `PROGRESS.md` is always the implementer's claim of where things stand; `review-*.md` is always the reviewer's.
 - Finding folders are **ephemeral**: they are deleted after the branch merges to main and the resolution is closed. No permanent or residual reference may point at them — not from code comments, source, tests, runners, or tools. Anything a finding produces that must outlive the branch (regression tests, doc updates, refactor-trigger entries) lands in the tree proper before the folder is closed, phrased so it stands alone without the folder.
+
+## Working with Baton
+
+This project coordinates work through Baton v12. Host agents and the owner follow the working conventions in Baton's guide `docs/EFFECTIVE-BATON.md` (shipped in each release's top-level `docs/`, beside `INSTALL.md`). Baton workers follow only the instructions delivered with their Run.
+
+The team name is `web`; its live instance is always `~/baton-instances/web/instance/instance.json`, operated with `~/baton-instances/web/instance/distro/baton-v12-stack`.
+
+Project rules:
+
+- Git owner: only the project owner commits, branches, tags and pushes the protected repository. Agents prepare diffs and scripts.
+- Rulings: a decision for one Run is a thread ruling; owner decisions that span Jobs are appended, dated, to `work/RULINGS.md`.
+- Host work: file a Job and open a host Run before starting, and keep its phase notes current.
+- Tests: run `just check-one <test file>` while iterating, and `just test`, `just stress` and `just perf` before handoff, one gate at a time. Report collected and executed counts.
+- Shared machine: cap all work at 4 CPUs in total (`taskset -c 0-3`, `DRIFT_TEST_JOBS=4`). Keep scratch files under `work/scratch/` (ignored by Git), never in `~` or `/tmp`; point `TMPDIR` there when running the gates.
+- Records: finding records live under `work/finding-<slug>/`, as described above.
+- Mail and changes: the copilot keeps the `status --until-change` wait running, answers mail on the Job it arrived on, and waits again.

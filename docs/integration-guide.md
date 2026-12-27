@@ -19,11 +19,13 @@ is independent and provides outbound HTTP/HTTPS via `net-tls`.
 
 ## Consumer prerequisites
 
-- Drift toolchain with `driftc` (driftc 0.35.0+ / runtime ABI 22 —
-  ABI 22 artifacts. ABI 22 changed the `String` representation, so
-  ABI 21 objects and packages cannot be linked against these artifacts
-  and must be rebuilt; compatibility applies only between pre-rule and
-  post-rule ABI 22 artifacts. 0.33.91 also rejects redundant
+- Drift toolchain with `driftc` (driftc 0.40.0+ / runtime ABI 23 —
+  ABI 23 artifacts. ABI 23 changed the runtime boundary, so ABI 22
+  objects and packages cannot be linked against these artifacts and
+  must be rebuilt. 0.40.0 also rejects implicit copies of non-Copy
+  values, including a non-Copy field read by value out of an owned
+  value (`E_OWNED_FIELD_COPY`): use `move`, `mem.replace` or a borrow.
+  0.33.91 and later reject redundant
   argument-position borrows (`E_REDUNDANT_ARG_BORROW`): when a
   parameter is declared `&T`/`&mut T`, the call site passes the value
   bare — these sources and all examples below use that spelling)

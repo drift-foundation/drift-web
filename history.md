@@ -470,3 +470,17 @@
   - `just stress` — all scenarios pass (REST concurrency, TLS contamination, pool-stale; + memcheck pass over the client scenarios)
   - `just perf` — PASS: raw 1.00 (≤ 1.22), rest 0.68 (≤ 0.84), framework 1.69 (≤ 1.95); small framework drift vs the 0.33.91 parity numbers (1.61 → 1.69), well inside the gate
 - Side observation: standalone `just build <artifact>` fails dep resolution because the recipe passes no `--package-root` (gate paths do); pre-existing, not 0.35.0-specific.
+
+## 2026-12-27
+
+- Adopted staged toolchain `drift-0.40.0+abi23` (pre-cert), coming from `0.35.0+abi22`:
+  - **zero source changes required** — the 0.40.0 ownership rules (`E_OWNED_FIELD_COPY` on a by-value read of a non-Copy field of an owned value; no implicit copy of a non-Copy value) reject nothing in the library, test or example sources; the compiler team's own type-check of this repository agrees
+  - ABI 22 → 23, so every package and its dependencies must be rebuilt
+- Lock re-resolved against the staged package root with `drift prepare`: `net-tls@0.6.4` → `net-tls@0.6.5` (no API change); lock `sha256` matches the 0.6.5 cert-claim artifact hash.
+- Bumped published versions (patch — ABI rebuild; published versions stay immutable): `web-jwt@0.5.4` → `0.5.5`, `web-rest@0.7.0` → `0.7.1`, `web-client@0.5.5` → `0.5.6`. Claims re-minted via `just reseal`; `drift trust check` green on all three.
+- Consumer-doc floor refresh: `README.md` and `docs/integration-guide.md` `0.35.0+` / ABI 22 → `0.40.0+` / ABI 23, with the ABI-22-must-rebuild note.
+- Project coordination moved to Baton v12: `AGENTS.md` gains a "Working with Baton" section; `work/scratch/` is git-ignored.
+- Validation under the staged toolchain `drift-0.40.0+abi23`, 4 CPUs, one gate at a time, after the reseal:
+  - `just test` — PASS: 200/200 executor jobs (80 builds, 120 runs: plain + ASAN + memcheck); `client-https-e2e` against `net-tls@0.6.5` both lanes; `consumer-check` 33/33 jobs against freshly staged packages
+  - `just stress` — PASS: REST concurrency, TLS contamination, pool-stale, plus the memcheck pass over the client scenarios
+  - `just perf` — PASS: raw 1.00 (≤ 1.22), rest 0.78 (≤ 0.84), framework 1.56 (≤ 1.95). One run on a shared, non-idle host pinned to 4 CPUs; `rest_cost` is above the 2026-07-26 sample maximum (0.73), so re-measure it on an idle host before reading it as a regression
